@@ -1,42 +1,68 @@
 # RCI · Real-time Continuous Intelligence
 
-**实时连续智能研究 · V0.2 · 2026-12-15**
+**English** · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
-> Never Stop Perceiving — 即使正在说话，也要继续观察。
+**Can an assistant notice that its advice has become wrong while it is still speaking?**
 
-RCI 研究如何让 AI 持续感知、持续思考、主动反馈并随时修正判断。首个实验是游戏实时伴随助手。玩家无需先提问。比如助手正在提醒玩家休息时，若观察到体力已经恢复，就应停止过时的建议，必要时简短更正。
+Imagine a game assistant suggesting a rest just as the player's stamina recovers. It should keep watching during speech, stop the outdated suggestion, and correct itself only if the player heard something misleading. A late model response should never restart the warning.
 
-## 文档导航
+RCI explores that interaction through offline notebooks. The first use case is a game companion that observes and advises while the player stays in control. Live capture, a complete real-time assistant, and the MCP/API interface remain research goals.
 
-| 文档 | 主要内容 |
+## Run the first experiment
+
+[Open P0 in Google Colab](https://colab.research.google.com/github/San-Lins/RCI/blob/main/RCI_P0_Synthetic_State_Tracking.ipynb) · [View the notebook on GitHub](RCI_P0_Synthetic_State_Tracking.ipynb)
+
+1. Start a fresh CPU runtime and choose **Runtime → Run all**. The notebook uses NumPy and synthetic trajectories. No video, GPU, or Drive mount is required.
+2. Check for `RCI P0 complete` at the end. The notebook saves and reloads `rci_p0_synthetic_v1.npy` in the working directory. Use an empty directory if running locally.
+3. Compare position error before and after calibration. Lower root mean square error (RMSE) is better.
+
+| Test condition | Raw updates | Learned calibration |
+| --- | ---: | ---: |
+| Same observation scale as training | 1.764 | 0.435 |
+| Previously unseen scale | 0.388 | 1.742 |
+
+Calibration helped on new trajectories at the training scale and hurt when the scale changed. This synthetic test illustrates why a video experiment needs independent recordings.
+
+## What the gameplay test showed
+
+[P1J-A](RCI_P1J_A.ipynb) compared scene classification schedules on one 13.95-second Minecraft clip at 1080p60. Eight timestamps supplied reference examples and 20 others served as checks. The rule below required two matching observations at least 50 ms apart before accepting a state change.
+
+| Schedule | Classifier calls | Correct checks |
+| --- | ---: | ---: |
+| Every frame | 837 | 17/20 |
+| Adaptive | 124 | 17/20 |
+| Uniform, offline | 124 | 17/20 |
+| Fixed 5 FPS | 70 | 17/20 |
+
+**Adaptive sampling tied uniform sampling at the same budget.** Fixed 5 FPS matched the score with fewer calls, although it missed different timestamps. Every method still decoded all 837 frames. The call counts alone cannot establish compute or energy savings.
+
+To reproduce this comparison, supply the exact `Minecraft_Beta_Gameplay.mp4` checked by SHA-256 in the notebook. The file is outside this repository. A fresh transcode of the linked source may have a different hash. See the [full results and test plan in Chinese](P1J.md) for timing, sampling offsets, and failure cases.
+
+<a id="实验笔记本"></a>
+
+## Experiment notebooks
+
+Each notebook runs independently. The identifiers track experiment order. The [roadmap](ROADMAP.md) lists the criteria for completing each research phase.
+
+| Question | Experiments |
 | --- | --- |
-| [研究方案](RESEARCH.md) | 六个模块、研究假设、对照实验和性能目标 |
-| [CLV 与运行时架构](ARCHITECTURE.md) | 从 H.264 码流构建增量视觉状态，接入异步认知与可中断语音 |
-| [研发路线](ROADMAP.md) | 离线验证、实时伴随、长时运行和原生事件感知 |
-| [协作约定](AGENTS.md) | 开发边界、验证要求与版本管理 |
+| How does motion affect state estimates? | [P0 synthetic tracking](RCI_P0_Synthetic_State_Tracking.ipynb) · [P0 H.264 replay](RCI_CLV_P0_Video.ipynb) · [P1 motion events](RCI_CLV_P1_Motion_Events.ipynb) |
+| Can the system remember objects across observations? | [P1B single object](RCI_CLV_P1B_Object_Memory.ipynb) · [P1C automatic detection](RCI_CLV_P1C_Auto_Memory.ipynb) · [P1D spatial memory](RCI_CLV_P1D_Scene_Memory.ipynb) |
+| Can new evidence cancel advice? | [P1E world state](RCI_P1E_World_State.ipynb) · [P1F asynchronous reasoning](RCI_P1F_Async_Cognition.ipynb) · [P1G interruptible Mandarin speech](RCI_P1G_Interruptible_Speech.ipynb) |
+| What changes on recorded gameplay? | [P1H gameplay replay](RCI_P1H_Gameplay.ipynb) · [P1I scene classification](RCI_P1I_Minecraft.ipynb) · [P1J-A sampling schedules](RCI_P1J_A.ipynb) |
 
-## 版本沿革
+## Research design
 
-- **CLV V0.1 · 2026-12-14**　提出压缩域视觉理解与原生事件感知两条研究路线。
-- **RCI V0.2 · 2026-12-15**　将 CLV 纳入持续认知系统，加入音频感知、共享世界状态、异步推理、长期记忆和主动响应。
+Continuous Latent Vision (CLV) is RCI's visual subsystem. The long-term goal is to update visual state from motion vectors, timing, and codec residuals, refreshing selected visual anchors when evidence becomes uncertain. The current PyAV replay decodes pixels. Its brightness differences are distinct from codec residuals.
 
-## 实验笔记本
+The proposed runtime keeps observing while reasoning and speech proceed independently. Each suggestion carries the facts it depends on and an expiry time. When those facts change, playback can stop and late results can be discarded.
 
-研究方案版本为 V0.2。下列编号表示实验顺序，路线图中的阶段仍按验收条件判断。各笔记本可在 Colab 中单独打开，从上到下运行。建议先用默认合成样本。
+Read the [research plan](RESEARCH.md), [architecture](ARCHITECTURE.md), and [contribution guidelines](AGENTS.md) in Chinese.
 
-- [P0 合成状态跟踪](RCI_P0_Synthetic_State_Tracking.ipynb)
-- [P0 H.264 视频回放](RCI_CLV_P0_Video.ipynb)
-- [P1 运动事件](RCI_CLV_P1_Motion_Events.ipynb)
-- [P1B 单目标记忆](RCI_CLV_P1B_Object_Memory.ipynb)
-- [P1C 自动检测与记忆](RCI_CLV_P1C_Auto_Memory.ipynb)
-- [P1D 多目标空间记忆](RCI_CLV_P1D_Scene_Memory.ipynb)
-- [P1E 世界状态](RCI_P1E_World_State.ipynb)
-- [P1F 异步认知](RCI_P1F_Async_Cognition.ipynb)
-- [P1G 可中断普通话语音](RCI_P1G_Interruptible_Speech.ipynb)
-- [P1H 游戏录像验证](RCI_P1H_Gameplay.ipynb)，第 9 步使用 Minecraft 样本。未触发播放中撤销时标为未覆盖。
-- [P1I 游戏场景状态对照](RCI_P1I_Minecraft.ipynb)，需提供指定的 Minecraft_Beta_Gameplay.mp4。使用同片 8 个原型对 另外 20 个时间点做回放检查，样本来自同一段录像，不能推断跨视频表现。
-- [P1J-A 固定与按需采样](RCI_P1J_A.ipynb) · [同片结果与跨片方案](P1J.md)。原确认策略在等调用量下打平。
+## Contributing
 
-P1G 的默认样本用于检查合成语音期间是否仍有视频帧到达，以及提示失效时能否中断和更正。音轨时间和视频时间分别记录。该实验尚不能证明真实游戏中的端到端延迟达标。
+The next experiment will freeze the sampling rules and compare them on at least three independent recordings. Reports of missed events, false alerts, or stale speech are especially useful. Include the commit, environment, steps, expected behavior, and actual behavior with anonymized timestamps. Keep private recordings, raw audio, credentials, and model weights out of the repository.
 
-P0 合成状态跟踪仅需 NumPy，会在当前目录生成 `rci_p0_synthetic_v1.npy`。请在空目录运行。对照两组位置 RMSE，注意观测缩放改变时，学习校准可能比直接累加误差更大。
+## License
+
+Copyright © 2026 San Lins. RCI's original software and accompanying documentation are available under the [MIT License](LICENSE). Third-party media, models, and dependencies retain their own licenses.
