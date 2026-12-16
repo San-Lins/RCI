@@ -33,6 +33,7 @@ RCI 研究如何让 AI 持续感知、持续思考、主动反馈并随时修正
 - [P1E 世界状态](RCI_P1E_World_State.ipynb)
 - [P1F 异步认知](RCI_P1F_Async_Cognition.ipynb)
 - [P1G 可中断普通话语音](RCI_P1G_Interruptible_Speech.ipynb)
+- [P1H 游戏录像验证](RCI_P1H_Gameplay.ipynb)，第 9 步使用 Minecraft 样本。未触发播放中撤销时标为未覆盖。
 
 P1G 的默认样本用于检查合成语音期间是否仍有视频帧到达，以及提示失效时能否中断和更正。音轨时间和视频时间分别记录。该实验尚不能证明真实游戏中的端到端延迟达标。
 
