@@ -176,29 +176,6 @@ def codec_compare():
         print("JEPA-codec", bf, sid, json.dumps(report))
 
 
-def hosted_compare():
-    """CLV 的临时依赖在上一进程结束时已删除，仅托管回放任务重新加载。"""
-    import os
-    import subprocess
-    import tempfile
-
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as target:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", target, "av==16.1.0", "numpy==2.4.6"], check=True, timeout=60)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "racer", target],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=120)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", target],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=95)
-        subprocess.run([sys.executable, "-m", "rci.clv.jepa.response",
-                        os.path.join(target, "features.jsonl"), os.path.join(target, "racer.jsonl")],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=60)
-
-
 def check():
     result = evaluate(trajectory(), synthetic=True)
     print("JEPA-01", json.dumps(result))
@@ -256,7 +233,6 @@ def check():
 
 
     check_reset()
-    hosted_compare()
 
 
 if __name__ == "__main__":
