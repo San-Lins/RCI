@@ -265,6 +265,44 @@ class _ProgressSimulation(_ReceiptSimulation):
         return super().take_correction(now_ms)
 
 
+class _SequencedProgress(_ProgressSimulation):
+    """Trust per-utterance FIFO counts, not the device clock.
+
+    A local delivery bound is needed only to conclude a short prefix is final.
+    Without that bound incomplete counts remain unknown.
+    """
+
+    def __init__(self, runtime, block_ms, *, delivery_bound_ms=None):
+        super().__init__(runtime, block_ms)
+        self.delivery_bound_ms = delivery_bound_ms
+        self.last_sequence = -1
+
+    def advance(self, now_ms, event=None):
+        actions = super().advance(now_ms, event)
+        if "speak" in actions:
+            self.last_sequence = -1
+        return actions
+
+    def report(self, utterance, sequence, completed, now_ms):
+        if not self.waiting or utterance != self.utterance or self.marker is None:
+            return False
+        _, stopped, claim_end = self.waiting
+        _, expires, drain = self.candidate
+        prior_time, prior_count = self.snapshot
+        if (type(sequence) is not int or sequence <= self.last_sequence
+                or type(completed) is not int or not prior_count <= completed <= self.delivered
+                or not max(stopped, prior_time) <= now_ms < expires
+                or (completed >= self.marker and now_ms < claim_end)
+                or (completed == self.delivered and now_ms < drain)):
+            return False
+        self.last_sequence = sequence
+        self.snapshot = (now_ms, completed)
+        if (completed < self.marker and self.delivery_bound_ms is not None
+                and now_ms - self.delivery_bound_ms >= drain):
+            self.candidate = self.waiting = None
+        return True
+
+
 if __name__ == "__main__":
     import unittest
 
@@ -738,5 +776,74 @@ if __name__ == "__main__":
                 p.advance(96, self.event("next", kind, 96))
                 self.assertFalse(p.progress("low", 7, 100, 105))
                 self.assertIsNone(p.take_correction(120))
+
+        def test_sequence_isolation_and_expiry(self):
+            p = self._stopped_player(self._schedules()["steady"], 81, _SequencedProgress)
+            self.assertFalse(p.report("other", 1, 7, 95))
+            self.assertFalse(p.report("low", 1, 7, 89))
+            self.assertTrue(p.report("low", 2, 7, 95))
+            self.assertFalse(p.report("low", 2, 7, 96))
+            self.assertFalse(p.report("low", 1, 7, 97))
+            self.assertFalse(p.report("low", 3, 6, 98))
+            self.assertIsNone(p.take_correction(99))
+            p.advance(100, self.event("next", "stamina.low", 100))
+            self.assertFalse(p.report("low", 4, 7, 105))
+            self.assertIsNone(p.take_correction(120))
+            q = self._stopped_player(self._schedules()["steady"], 81, _SequencedProgress)
+            self.assertFalse(q.report("low", 1, 7, 181))
+            self.assertIsNone(q.take_correction(181))
+
+        def test_progress_channel_faults(self):
+            from copy import copy
+
+            # No callbacks after recovery. Only scalar/tuple fields change on each copy.
+            cases = [(t, self._stopped_player(cb, t, _SequencedProgress))
+                     for cb in self._schedules().values() for t in range(60, 140)]
+            for fault, lost, delays, offset in (
+                    ("clean", 0, (5,), 0), ("drop1", 1, (5,), 0),
+                    ("drop2", 2, (5,), 0), ("reorder", 0, (45, 5), 0),
+                    ("fast", 0, (5,), 12), ("slow", 0, (5,), -12),
+                    ("mixed", 1, (45, 5), 12)):
+                for sequenced in (False, True):
+                    waits = []
+                    missed = false = unknown = 0
+                    for t, base in cases:
+                        # Blocks start at 20, 30, ... Stop wins a tie at 80.
+                        heard = t > 80
+                        for phase in range(30):
+                            p = copy(base)
+                            p.delivery_bound_ms = 45
+                            events = [(p.busy_until, -1, 0, 0)]
+                            first = t + (phase - t) % 30
+                            for seq, sample in enumerate(range(first, t + 100, 30)):
+                                arrival = sample + delays[seq % len(delays)]
+                                if seq < lost or arrival >= t + 100:
+                                    continue
+                                count = min((sample - 20) // 10, (t - 21) // 10 + 1)
+                                events.append((arrival, seq, count, sample + offset))
+                            emitted = False
+                            for now, seq, count, stamp in sorted(events):
+                                if seq >= 0:
+                                    if sequenced:
+                                        p.report("low", seq, count, now)
+                                    else:
+                                        p.progress("low", count, stamp, now)
+                                if p.take_correction(now) is not None:
+                                    self.assertFalse(emitted)
+                                    self.assertGreaterEqual(now, base.busy_until)
+                                    emitted = True
+                                    waits.append(now - t)
+                            unknown += int(p.waiting is not None)
+                            missed += int(heard and not emitted)
+                            false += int(not heard and emitted)
+                            self.assertIsNone(p.take_correction(t + 100))
+                    self.assertEqual(false, 0)
+                    self.assertEqual(len(waits) + missed, 7080)
+                    if sequenced and fault in ("clean", "drop1", "fast", "slow", "reorder"):
+                        self.assertEqual(missed, 0)
+                    waits.sort()
+                    p95 = waits[(95 * len(waits) - 1) // 100] if waits else None
+                    print(f"channel={fault} seq={sequenced} n=9600 missed={missed} "
+                          f"false={false} unknown={unknown} p95_ms={p95}")
 
     unittest.main(verbosity=2)
