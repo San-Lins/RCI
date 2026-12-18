@@ -89,3 +89,18 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 
 - prototype/continuous-state-v1 起点 37c4a49。只改 rci/clv/state.py，保留默认逐块算法与 v1。JEPA 已复现原 JSONL。
 - 固定 P1H 原片和转码，在托管云端临时加载 PyAV、NumPy。关闭矢量、逐块、批量各预热一次，然后轮换三轮，报告各项中位数。两算法须逐帧保持时钟、缺失位置、缺口与配对，三维最大绝对误差不超过 1e-12。各自重复导出须一致。未运行。
+
+## 2026-12-17 · CLV-01 批量统计对照完成
+
+- prototype/continuous-state-v1 仅改 rci/clv/state.py。[d23cc1d](https://github.com/San-Lins/RCI/commit/d23cc1da33fba1fda9b18a1e8d7cbe4c6bcbf9b1) 的 [Actions 日志](https://github.com/San-Lins/RCI/actions/runs/50245861928/job/154969234654) 含三轮原始 ns。ubuntu-latest、Python 3.14.4、PyAV 16.1.0、NumPy 2.4.6。复现用 `python3 -m rci.clv.state benchmark "$(mktemp -d)"`。源片、转码参数和 MP4 摘要与上一节一致。单线程，每种预热一次后循环移位，三轮取中位数，各列独立统计，单位为整段 ms。
+
+| 配置 | 完整解码 | 特征处理含检查 | 两项之和的中位数 |
+|---|---:|---:|---:|
+| 关闭矢量 | 244.51 | 4.68 | 249.21 |
+| 逐块 | 255.39 | 299.03 | 554.54 |
+| NumPy 批量 | 253.36 | 29.74 | 283.64 |
+
+- 特征处理约快 10.06 倍，两项合计比逐块少 48.85%，比关闭矢量多 13.82%。不含解封装、事件生成、转码、导入和文件 IO，未做 RGB 或模型调用。单个开发片段，无端到端节省结论。请勿跨云端机器比较绝对时间。
+- 837 行、13 缺口、13 锚点、811 对，时间、缺失位置和非特征字段一致，未来参考和 B 帧为零。最大绝对误差 1.21431e-16，低于 1e-12。两种算法各自输出稳定，浮点舍入使 JSONL 摘要不同。逐块摘要沿用前节，批量 SHA-256 为 `3943b5759119f37835d305c4666b052d356748e5d80f5f00c21e903e197f1b31`。
+- 保留默认逐块，显式 `python3 -m rci.clv.state export input.mp4 --batch > features.jsonl 2> stats.json` 启用批量。未改变 v1。未覆盖独立录像、批量 B 帧、实时调度或 JEPA 下游误差。下一步在第二段独立录像检查泛化和每帧 P95，另测 B 帧未来引用计数。
+- [a3875e9](https://github.com/San-Lins/RCI/commit/a3875e99d0bff7f60ab60940e357d77eaeabeb04) 已移除 CLV 临时依赖安装和自动实验入口，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50245954538/job/154969526881) 通过，含 runtime 15 项和联调 2 项。该次未重跑 CLV 批量基准。
