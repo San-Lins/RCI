@@ -152,3 +152,10 @@
 ## 2026-12-18 · RCI-01 补充实验 8 · 进行中
 
 - prototype/continuous-state-v1 起点 59b92bc。计划在 rci/runtime.py 增加离线 PCM 音频流和 WAV 回放入口，按音频块推进，依据已写入的关键片段结束标记决定是否更正。验证提前恢复、关键内容后恢复、断流和过期。仅使用合成音频，托管环境临时检查中文语音，保持 v1。
+
+## 2026-12-18 · RCI-01 补充实验 8 · 离线中文 PCM 验证完成
+
+- prototype/continuous-state-v1 只改 rci/runtime.py，保留 v1。在 Ubuntu 26.04、Python 3.14.4、espeak-ng 1.52.0 中文 cmn、语速 195 下预合成三段单声道 16 位 PCM，10 ms 一块，按累计采样位置切分。带 espeak-ng 的环境可在分支根目录运行 `python3 -m rci.runtime --speech-demo demo.wav`，输出路径须未占用。
+- [首次检查](https://github.com/San-Lins/RCI/actions/runs/50263290952) 缺 libpulse-simple.so.0。临时目录补齐依赖后 [7d91461 云端验证](https://github.com/San-Lins/RCI/actions/runs/50263438161/job/155027499592) runtime 29/29、replay 2/2。22050 Hz，69303 样本。关键句“体力不足。”结束于 23659，1323 ms 注入恢复，样本 29326 停止“建议停下来休息一下。”并开始“体力已经恢复了。”，更正结束于 65052。回读 WAV 逐字节比对提示前缀、更正和尾部静音一致。
+- [52e36d7](https://github.com/San-Lins/RCI/commit/52e36d7b9371e0237a4bddd646e617882214ea42) 移除临时自动下载，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50263501124/job/155027706793) `python3 -m rci.runtime` 28 通过、1 跳过（无可选 espeak-ng），`python3 -m rci.replay -v` 2/2。另覆盖提前恢复、重复、断流、到期、再次低体力、非整数块采样数。临时音频未入库。
+- 约 7 ms 是离线回放时钟的块边界差，不含合成、设备或真实调度。结束标记只确认文件写入，未验证可听性。下一步将合成放入独立工作队列并注入迟到片段，检查感知推进与旧音频隔离。
