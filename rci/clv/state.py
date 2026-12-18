@@ -523,15 +523,15 @@ def racer(directory):
                     first = stamp
                 stamps.append(stamp - first)
                 scaled = frame.reformat(640, 360, format="yuv420p")
+                # VP8 decodes to I/P pictures. Let x264 choose its own picture types.
+                scaled.pict_type = av.video.frame.PictureType.NONE
                 scaled.time_base = Fraction(1, 1000)
                 scaled.pts = int(stamps[-1] * 1000)
                 for packet in stream.encode(scaled):
-                    packet.duration = 17
                     dst.mux(packet)
                 if len(stamps) == 600:
                     break
             for packet in stream.encode():
-                packet.duration = 17
                 dst.mux(packet)
         data = output.getvalue()
         print("CLV-rate", rate, stamps[-1], flush=True)
