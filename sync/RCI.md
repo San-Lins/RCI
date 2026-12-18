@@ -159,3 +159,7 @@
 - [首次检查](https://github.com/San-Lins/RCI/actions/runs/50263290952) 缺 libpulse-simple.so.0。临时目录补齐依赖后 [7d91461 云端验证](https://github.com/San-Lins/RCI/actions/runs/50263438161/job/155027499592) runtime 29/29、replay 2/2。22050 Hz，69303 样本。关键句“体力不足。”结束于 23659，1323 ms 注入恢复，样本 29326 停止“建议停下来休息一下。”并开始“体力已经恢复了。”，更正结束于 65052。回读 WAV 逐字节比对提示前缀、更正和尾部静音一致。
 - [52e36d7](https://github.com/San-Lins/RCI/commit/52e36d7b9371e0237a4bddd646e617882214ea42) 移除临时自动下载，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50263501124/job/155027706793) `python3 -m rci.runtime` 28 通过、1 跳过（无可选 espeak-ng），`python3 -m rci.replay -v` 2/2。另覆盖提前恢复、重复、断流、到期、再次低体力、非整数块采样数。临时音频未入库。
 - 约 7 ms 是离线回放时钟的块边界差，不含合成、设备或真实调度。结束标记只确认文件写入，未验证可听性。下一步将合成放入独立工作队列并注入迟到片段，检查感知推进与旧音频隔离。
+
+## 2026-12-18 · RCI-01 补充实验 9 · 进行中
+
+- prototype/continuous-state-v1 起点 52e36d7。在 rci/runtime.py 增加有界后台合成和逐块取音。用阻塞合成、恢复、断流、超时和新提示测试旧结果隔离，另在托管环境临时运行中文异步 WAV 回放。保留 v1 与上轮离线入口。
