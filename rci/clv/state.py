@@ -10,6 +10,7 @@ python -m rci.clv.state gameplay EMPTY_DIRECTORY  # download public P1H excerpt
 python -m rci.clv.state benchmark EMPTY_DIRECTORY  # requires NumPy and PyAV
 python -m rci.clv.state racer EMPTY_DIRECTORY  # public Tux Racer P50/P95 check
 python -m rci.clv.state paced  # public Tux Racer DTS-paced decode, PyAV only
+python -m rci.clv.state burst  # virtual feature delivery stalls on public Tux Racer
 Use export --batch for opt-in NumPy reduction (floating point rounding can differ).
 Consume outputs only on success. Positive MV source indicates a future
 reference. Keep such recordings separate from causal prediction tests.
@@ -557,7 +558,147 @@ def paced_replay(data, stamps, bf):
           ms={k: latency_summary(v) for k, v in metrics.items()})), flush=True)
 
 
-def racer(directory, paced=False):
+class FeatureWindow:
+    """Optional clock-driven guard for ordered, self-contained motion samples only."""
+
+    def __init__(self):
+        self.state = VisualState()
+        self.now = -1
+        self.closed_until = -1
+
+    def tick(self, now):
+        if now < self.now:
+            raise ValueError("clock rollback")
+        self.now = now
+        last = self.state.last
+        if not last or self.state.gap or now < last["expires_ms"]:
+            return None
+        deadline = last["expires_ms"]
+        gap = dict(last, type="stream.gap", id="timeout/" + last["id"],
+                   observed_ms=deadline, received_ms=now, expires_ms=deadline,
+                   features=None, gap=True, confidence=0.0, reason="expired")
+        accepted = self.state.observe(gap)
+        if accepted is None:
+            raise RuntimeError("timeout not recorded")
+        self.closed_until = deadline
+        return accepted
+
+    def deliver(self, row, now):
+        """Drive tick before delivery. Recovery requires a post-cutoff feature."""
+        if now != self.now:
+            raise ValueError("tick first")
+        t = row["observed_ms"]
+        if t < self.closed_until or t > row["received_ms"] or row["received_ms"] > now:
+            return None
+        if row["type"] not in ("stream.gap", "stream.anchor", "clv.motion"):
+            raise ValueError("not a motion observation")
+        if row["type"] != "stream.gap" and (now >= row["expires_ms"] or
+                                             not row.get("features")):
+            return None
+        if self.state.gap and row["type"] == "clv.motion":
+            # Each independent coded-motion statistic can seed a new segment.
+            row = dict(row, type="stream.anchor")
+        return self.state.observe(row)
+
+
+def burst_trial(rows, pause, policy):
+    from itertools import groupby
+
+    release = 2500 + pause
+    guard = FeatureWindow()
+    state = guard.state
+    out = dict(peak=0, expired=0, cutoff=0, skipped=0, stale_ms=0,
+               timeout=0, first_age=None, accepted=0)
+    def arrival(row):
+        t = row["observed_ms"]
+        return release if 2500 <= t < release else t
+
+    for now, group in groupby(rows, arrival):
+        batch = list(group)
+        out["peak"] = max(out["peak"], len(batch))
+        if state.last and not state.gap:
+            due = state.last["expires_ms"]
+            if due <= now:
+                if policy == "original":
+                    out["stale_ms"] += now - due
+                else:
+                    if guard.tick(due) is None or not state.gap:
+                        raise AssertionError("timeout")
+                    out["timeout"] += 1
+        if policy != "original":
+            guard.tick(now)
+        for index, raw in enumerate(batch):
+            row = dict(raw, received_ms=now)
+            gap = row["type"] == "stream.gap"
+            expired = not gap and now >= row["expires_ms"]
+            if expired:
+                out["expired"] += 1
+            elif not gap and row["observed_ms"] < guard.closed_until:
+                out["cutoff"] += 1
+            elif (policy == "latest" and not gap and index + 1 < len(batch)
+                  and batch[index + 1]["type"] == "clv.motion"):
+                out["skipped"] += 1
+                continue
+            accepted = state.observe(row) if policy == "original" else guard.deliver(row, now)
+            if accepted and expired:
+                raise AssertionError("stale delivery")
+            if accepted and not gap:
+                out["accepted"] += 1
+                if now >= release and out["first_age"] is None:
+                    out["first_age"] = now - row["observed_ms"]
+    if not state.last or state.last["id"] != rows[-1]["id"]:
+        raise AssertionError("did not recover")
+    return out
+
+
+def burst_replay(data, stamps):
+    import hashlib
+    from io import BytesIO
+    import json
+
+    stats = {}
+    samples = list(video_samples(BytesIO(data), stats))
+    if stats["b_frames"] or stats["future_ref_frames"] or [t for t, _ in samples] != stamps:
+        raise ValueError("expected display-ordered no-B input")
+    session = hashlib.sha256(data).hexdigest()
+    rows = list(events(samples, session, 250, stats))
+    lines = [json.dumps(r, separators=(",", ":")) for r in rows]
+    original = hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+    print("CLV-input", session, original, stats["time_base"], replay(lines))
+    if original != "af99f7d33a387b2b9c3f0ea48da343e1b9b04e09552fb73c58bb5f988aceb0a0":
+        raise ValueError("unexpected racer features")
+    for row in rows:
+        row["expires_ms"] = row["observed_ms"] + 100
+    for pause in (0, 50, 100, 250, 500):
+        results = [burst_trial(rows, pause, p) for p in ("original", "fifo", "latest")]
+        print("CLV-burst", pause, json.dumps(results), flush=True)
+        for result in results:
+            if sum(result[k] for k in ("accepted", "skipped", "cutoff", "expired")) != 595:
+                raise AssertionError("unaccounted observations")
+        if pause >= 100 and not (results[0]["stale_ms"] and results[1]["timeout"] == 1
+                                 and results[2]["timeout"] == 1):
+            raise AssertionError("missing timeout")
+
+
+def check_window():
+    window = FeatureWindow()
+    a = dict(id="a", session="s", source="clv", observed_ms=0, received_ms=0,
+             expires_ms=100, revision=1, type="stream.anchor", features=[0., 0., 0.])
+    window.tick(0)
+    assert window.deliver(a, 0)
+    assert window.tick(99) is None and window.tick(100)["type"] == "stream.gap"
+    assert window.tick(100) is None and window.state.predict() is None
+    late = dict(a, id="b", observed_ms=90, received_ms=100, expires_ms=190, revision=2)
+    assert window.deliver(late, 100) is None
+    fresh = dict(late, observed_ms=100, type="clv.motion", expires_ms=200)
+    assert window.deliver(dict(fresh, predicted=True), 100) is None
+    assert window.deliver(fresh, 100)["type"] == "stream.anchor"
+    assert window.deliver(fresh, 100) is None
+    assert window.tick(190) is None
+    assert window.deliver(dict(late, id="c"), 190) is None
+
+
+def racer(directory, paced=False, burst=False):
     """Sunspire Studios, Tux Racer, Ingo's Speedway (GPL-2.0-or-later).
     https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm
     Temporary, silent 640x360 transcodes. Save only no-B scalar observations.
@@ -610,6 +751,9 @@ def racer(directory, paced=False):
                 dst.mux(packet)
         data = output.getvalue()
         print("CLV-rate", rate, stamps[-1], flush=True)
+        if burst:
+            burst_replay(data, stamps)
+            return
         if paced:
             paced_replay(data, stamps, bf)
             continue
@@ -622,7 +766,26 @@ def racer(directory, paced=False):
         file.write(observations)
 
 
+def hosted_gameplay():
+    """Temporary hosted run of the Tux Racer experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "burst"],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
+
+
 def check_offline():
+    check_window()
     assert latency_summary(range(1_000_000, 21_000_000, 1_000_000)) == [10, 19, 20]
     import json
     from fractions import Fraction
@@ -654,6 +817,9 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[1:] == ["burst"]:
+        racer(None, burst=True)
+        sys.exit(0)
     if sys.argv[1:] == ["paced"]:
         racer(None, paced=True)
         sys.exit(0)
@@ -670,6 +836,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
