@@ -462,24 +462,6 @@ def gameplay(directory, compare=False):
     print("CLV-game", json.dumps(result), flush=True)
 
 
-def hosted_gameplay():
-    """Temporary hosted run of the P1H experiment."""
-    import os
-    import subprocess
-    import sys
-    import tempfile
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", folder, "av==16.1.0", "numpy==2.4.6"], check=True, timeout=40)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "benchmark", folder],
-                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
-
-
 def check_offline():
     import json
     from fractions import Fraction
@@ -521,7 +503,6 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
-    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
