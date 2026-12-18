@@ -36,3 +36,6 @@ if __name__ == "__main__":
         mse = sum(errors)/len(errors)
         print("slope", slope, "predictor MSE", mse, "persistence MSE", slope**2)
         assert (mse < slope**2) == (slope == 1)
+
+    from .evaluate import check
+    check()
