@@ -118,7 +118,7 @@ def run(paths):
             total[m].update(scores[m])
         all_causes.update(causes)
         print("edges", name, json.dumps([scores, causes]))
-    if seen == set(HASHES):
+    if seen == set(HASHES.values()):
         assert sum(all_causes.values()) == 756
         for s in total.values():
             assert s["second"] == 496 + s["gain"] - s["loss"]
