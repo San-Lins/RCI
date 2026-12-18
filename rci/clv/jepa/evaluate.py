@@ -1,4 +1,6 @@
 """JEPA-01 离线逐步评测。python -m rci.clv.jepa.evaluate [单录像.jsonl]
+--compare 单录像.jsonl 比较回退基线。--codec 需 PyAV 16.1.0。
+冻结潜在模型见 python -m rci.clv.jepa.latent [单录像.jsonl]。
 
 输入按到达顺序读取，禁止重排。每段冷启动。逐对先计分再在线更新，
 不代表冻结权重的留出评测。耗时仅累计有效配对的预测与更新，单位 ns，
@@ -172,29 +174,6 @@ def codec_compare():
         print("JEPA-codec", bf, sid, json.dumps(report))
 
 
-def hosted_compare():
-    """CLV 的临时依赖在上一进程结束时已删除，仅托管回放任务重新加载。"""
-    import os
-    import subprocess
-    import tempfile
-
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as target:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", target, "av==16.1.0", "numpy==2.3.5"], check=True, timeout=60)
-        subprocess.run([sys.executable, "-m", "rci.clv.jepa.evaluate", "--codec"],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", target],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=95)
-        subprocess.run([sys.executable, "-m", "rci.clv.jepa.latent",
-                        os.path.join(target, "features.jsonl")],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=60)
-
-
 def check():
     result = evaluate(trajectory(), synthetic=True)
     print("JEPA-01", json.dumps(result))
@@ -252,7 +231,6 @@ def check():
 
 
     check_reset()
-    hosted_compare()
 
 
 if __name__ == "__main__":
