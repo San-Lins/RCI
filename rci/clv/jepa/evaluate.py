@@ -188,7 +188,10 @@ def hosted_compare():
                         "--target", target, "av==16.1.0", "numpy==2.3.5"], check=True, timeout=60)
         subprocess.run([sys.executable, "-m", "rci.clv.jepa.evaluate", "--codec"],
                        env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
-        subprocess.run([sys.executable, "-m", "rci.clv.jepa.latent"],
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", target],
+                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=95)
+        subprocess.run([sys.executable, "-m", "rci.clv.jepa.latent",
+                        os.path.join(target, "features.jsonl")],
                        env=dict(os.environ, PYTHONPATH=target), check=True, timeout=60)
 
 
