@@ -16,3 +16,10 @@
 
 - 开发分支 prototype/continuous-state-v1，起点 2cc9b34。保持接口 v1，由模拟时钟独立驱动 tick，验证无输入到期、恢复、重复、乱序、断流和旧推理迟到。
 - 计划通过 GitHub Actions 运行模拟检查，尚未验证本轮结果及真实音频。暂无跨模块阻塞。
+
+## 2026-12-17 · RCI-01 · 模拟验证完成，待协调窗口验收
+
+- prototype/continuous-state-v1 提交 [5591a89](https://github.com/San-Lins/RCI/commit/5591a89eb37a34b83abae86a7f31ed872de0b033) 仅更新 rci/runtime.py 的自测入口，保留 Runtime 行为及接口 v1。已回读远端内容。
+- [GitHub Actions 日志](https://github.com/San-Lins/RCI/actions/runs/50241112878/job/154953675378) · Ubuntu 26.04，Python 3.14.4。运行 `python3 -m rci.runtime` 通过 5/5，`python3 -m rci.replay -v` 通过 2/2。另执行 `python3 -m rci.clv.state` 和 `python3 -m rci.clv.jepa.predictor` 成功。未见失败样例。
+- 5 组合成时序均从 12 ms 提示、100 ms 到期开始。无新观测时 99 ms 未停止，100 ms 首次 tick 返回一次 stop，重复 tick 无动作。恢复与到期同刻只停一次。覆盖重复与乱序事件、断流等待锚点、依据刷新及新提示期间旧推理迟到，旧依据均被拒绝。
+- 无阻塞。仍需调用方驱动 tick，未验证真实音频、实时调度或游戏效果。建议下一步注入时钟调度延迟和模拟播放队列积压，测量从失效到清空缓冲的延迟。可供 INT-01 引用。
