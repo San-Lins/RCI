@@ -36,7 +36,201 @@ class VisualState:
         return self.predictor.predict(tuple(snap["features"]))
 
 
+def motion_features(vectors, width, height):
+    """Block-weighted FFmpeg reference offsets, not object velocities."""
+    from math import hypot
+
+    sx = sy = length = 0.0
+    count = 0
+    for mv in vectors:
+        if mv.motion_scale <= 0:
+            return None
+        x = mv.motion_x / (mv.motion_scale * width)
+        y = mv.motion_y / (mv.motion_scale * height)
+        sx += x
+        sy += y
+        length += hypot(x, y)
+        count += 1
+    return [sx / count, sy / count, length / count] if count else None
+
+
+def events(samples, session, max_gap_ms, stats):
+    """Consume (PTS in rational seconds, features or None) in display order."""
+    if max_gap_ms <= 0:
+        raise ValueError("max_gap_ms")
+    origin = previous = None
+    active = False
+    revision = t = 0
+    stats.update(frames=0, missing_mv=0, bad_pts=0, jumps=0, gaps=0, anchors=0)
+
+    def event(kind, values, reason=None):
+        nonlocal revision
+        revision += 1
+        return dict(id=f"{session}:{revision}", session=session, source="clv",
+                    type=kind, revision=revision, observed_ms=t, received_ms=t,
+                    expires_ms=t + max_gap_ms, gap=values is None, features=values,
+                    confidence=float(values is not None), reason=reason,
+                    evidence=[f"{session}/frame/{stats['frames'] - 1}"])
+
+    for stamp, values in samples:
+        stats["frames"] += 1
+        stats["missing_mv"] += values is None
+        reason = None
+        if stamp is None or (previous is not None and stamp <= previous):
+            stats["bad_pts"] += 1
+            reason = "invalid_pts"
+            values = None
+        else:
+            if origin is None:
+                origin = stamp
+            if previous is not None and (stamp - previous) * 1000 > max_gap_ms:
+                stats["jumps"] += 1
+                reason = "time_jump"
+            previous = stamp
+            t = int((stamp - origin) * 1000)
+            if values is None:
+                reason = reason or "missing_mv"
+        if reason and (active or not revision):
+            stats["gaps"] += 1
+            yield event("stream.gap", None, reason)
+            active = False
+        if values is not None:
+            stats["anchors"] += not active
+            yield event("clv.motion" if active else "stream.anchor", values)
+            active = True
+    if not stats["frames"]:
+        raise ValueError("empty video")
+
+
+def replay(lines):
+    """Validate the offline subset and pass every record through VisualState."""
+    import json
+    import math
+
+    state = VisualState()
+    active = False
+    pairs = gaps = anchors = rows = 0
+    for rows, line in enumerate(lines, 1):
+        e = json.loads(line)
+        values = e["features"]
+        gap = e["type"] == "stream.gap"
+        expected = "clv.motion" if active else "stream.anchor"
+        valid = (values is None if gap else
+                 e["type"] == expected and isinstance(values, list) and
+                 len(values) == 3 and all(type(x) in (int, float) and math.isfinite(x)
+                                          for x in values))
+        if (not valid or e["gap"] is not gap or e["revision"] != rows or
+                e["received_ms"] != e["observed_ms"] or state.observe(e) is None):
+            raise ValueError(f"invalid CLV row {rows}")
+        pairs += active and not gap
+        anchors += not active and not gap
+        gaps += gap
+        active = not gap
+    if not rows:
+        raise ValueError("empty replay")
+    return dict(rows=rows, pairs=pairs, gaps=gaps, anchors=anchors)
+
+
+def video_samples(source, stats):
+    """Full decode including decoder flush. No RGB conversion or model calls."""
+    from time import perf_counter_ns
+    import av
+
+    with av.open(source) as container:
+        stream = container.streams.video[0]
+        codec = stream.codec_context
+        if codec.name != "h264":
+            raise ValueError("expected H.264")
+        codec.options = {**codec.options, "flags2": "+export_mvs"}
+        codec.thread_count = 1
+        stats.update(pyav=av.__version__, codec=codec.name, stream=stream.index,
+                     time_base=str(stream.time_base), width=codec.width, height=codec.height,
+                     demux_ns=0, decode_ns=0, feature_ns=0, rgb_ns=0, model_calls=0)
+        packets = iter(container.demux(stream))
+        while True:
+            start = perf_counter_ns()
+            packet = next(packets, None)
+            stats["demux_ns"] += perf_counter_ns() - start
+            if packet is None:
+                break
+            start = perf_counter_ns()
+            frames = packet.decode()
+            stats["decode_ns"] += perf_counter_ns() - start
+            for frame in frames:
+                start = perf_counter_ns()
+                stamp = None if frame.pts is None else frame.pts * frame.time_base
+                vectors = frame.side_data.get("MOTION_VECTORS")
+                values = motion_features(() if vectors is None or frame.is_corrupt else vectors,
+                                         frame.width, frame.height)
+                stats["feature_ns"] += perf_counter_ns() - start
+                yield stamp, values
+
+
+def cli():
+    import argparse
+    import hashlib
+    import json
+    import sys
+
+    parser = argparse.ArgumentParser(description="CLV-01 candidate JSONL")
+    parser.add_argument("mode", choices=("export", "replay"))
+    parser.add_argument("path")
+    parser.add_argument("--max-gap-ms", type=int, default=250)
+    args = parser.parse_args()
+    if args.mode == "replay":
+        with open(args.path, encoding="utf-8") as lines:
+            print(json.dumps(replay(lines)))
+        return
+    digest = hashlib.sha256()
+    with open(args.path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+        source.seek(0)
+        session = digest.hexdigest()
+        stats = dict(sha256=session, dimension=3, max_gap_ms=args.max_gap_ms,
+                     schema="clv-motion-draft-1", units=["dx/w", "dy/h", "norm"])
+        for row in events(video_samples(source, stats), session, args.max_gap_ms, stats):
+            print(json.dumps(row, allow_nan=False, separators=(",", ":")))
+    print(json.dumps(stats), file=sys.stderr)
+    if not stats["anchors"]:
+        raise ValueError("no usable vectors with valid timestamps")
+
+
+def check_offline():
+    import json
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    mv = SimpleNamespace(motion_x=2, motion_y=0, motion_scale=2)
+    x = motion_features([mv], 10, 10)
+    assert x == [0.1, 0.0, 0.1]
+    assert motion_features([], 10, 10) is None
+    samples = [(Fraction(i, 25), v) for i, v in enumerate([x, x, None, None, x, x])]
+    stats = {}
+    rows = list(events(samples, "demo", 250, stats))
+    assert rows == list(events(samples, "demo", 250, {}))
+    assert stats["missing_mv"] == 2 and rows[2]["features"] is None
+    assert replay(map(json.dumps, rows)) == dict(rows=5, pairs=2, gaps=1, anchors=2)
+    broken = [(0, x), (1, x), (1, x), (None, x), (0, x), (Fraction(11, 10), x)]
+    result = replay(map(json.dumps, events(broken, "demo", 250, stats)))
+    assert stats["bad_pts"] == 3 and stats["jumps"] == 1
+    assert result == dict(rows=5, pairs=0, gaps=2, anchors=3)
+    for invalid in (dict(rows[3], type="clv.motion"), dict(rows[3], features=[0])):
+        try:
+            replay(map(json.dumps, rows[:3] + [invalid]))
+        except ValueError:
+            continue
+        raise AssertionError("invalid recovery accepted")
+    print("CLV-01: deterministic replay, 5 rows / 2 pairs; broken clock / 0 pairs")
+
+
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1:
+        cli()
+        sys.exit(0)
+    check_offline()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
