@@ -164,6 +164,51 @@ class _SpeechSimulation(_PlaybackSimulation):
         return block
 
 
+class _ReceiptSimulation(_SpeechSimulation):
+    """Wait for a device report before assuming a stopped claim was audible.
+
+    The device reports the final retained block boundary, including any
+    currently playing block. Without a report, reserve the original device
+    interval and suppress speculative corrections. Per-session IDs are unique.
+    """
+
+    def __init__(self, runtime, block_ms):
+        super().__init__(runtime, block_ms)
+        self.waiting = None
+
+    def advance(self, now_ms, event=None):
+        claim_end = self.claim_end
+        actions = super().advance(now_ms, event)
+        if self.candidate is None:
+            self.waiting = None
+        elif "stop" in actions:
+            self.waiting = (self.candidate[0], now_ms, claim_end)
+        return actions
+
+    def acknowledge(self, recovery_id, retained_until, now_ms):
+        if not self.waiting or recovery_id != self.waiting[0]:
+            return False
+        _, stopped, claim_end = self.waiting
+        _, expires, original_end = self.candidate
+        if (now_ms < stopped or not min(stopped, original_end) <= retained_until <= original_end
+                or (original_end - retained_until) % self.block_ms):
+            return False
+        self.waiting = None
+        self.busy_until = retained_until
+        if retained_until < claim_end or now_ms >= expires:
+            self.candidate = None
+        else:
+            self.candidate = (recovery_id, expires, max(retained_until, now_ms))
+        return True
+
+    def take_correction(self, now_ms):
+        if self.waiting:
+            if now_ms >= self.candidate[1]:
+                self.waiting = self.candidate = None
+            return None
+        return super().take_correction(now_ms)
+
+
 if __name__ == "__main__":
     import unittest
 
@@ -481,13 +526,16 @@ if __name__ == "__main__":
             self.assertIsNone(p.take_correction(recovery + tail + 1))
             return missing, tail, heard
 
-        def test_adaptive_and_fixed_on_identical_callbacks(self):
-            schedules = {
+        def _schedules(self):
+            return {
                 "steady": range(20, 140, 10),
                 "mild": (20, 32, 40, 52, 60, 72, 80, 92, 100, 112, 120, 132),
                 "burst": (20, 30, 40, 50, 60, 92, 100, 110, 120, 130),
                 "repeat": (20, 30, 55, 65, 90, 100, 125, 135),
             }
+
+        def test_adaptive_and_fixed_on_identical_callbacks(self):
+            schedules = self._schedules()
             for depth in (2, 4, "auto"):
                 for flush in (False, True):
                     rows = []
@@ -507,5 +555,70 @@ if __name__ == "__main__":
                           f"tail_mean={sum(tails)/len(rows):.3f} "
                           f"tail_p95={sorted(tails)[303]} tail_max={max(tails)} "
                           f"corrections={sum(heard)}")
+
+        def _stopped_player(self, callbacks, recovery):
+            p = _ReceiptSimulation(Runtime(), 10)
+            p.advance(12, dict(self.low, expires_ms=200))
+            for i in range(16):
+                self.assertTrue(p.submit("low", "claim_end" if i == 6 else i, 15))
+            for ms in range(20, recovery):
+                if ms in callbacks:
+                    p.refill(ms, 4)
+                self.assertGreater(p.busy_until, ms)
+            event = self.event("ok", "stamina.recovered", recovery)
+            self.assertEqual(p.advance(recovery, event), ["stop"])
+            self.assertFalse(p.pending)
+            return p
+
+        def test_receipt_fault_matrix(self):
+            for mode in (0, 5, 15, 30, "failed", "lost"):
+                tails, waits, missed = [], [], 0
+                for callbacks in self._schedules().values():
+                    for t in range(60, 140):
+                        p = self._stopped_player(callbacks, t)
+                        execute = t + (mode if isinstance(mode, int) else 0)
+                        report = execute + 5
+                        # No underruns. Only blocks started before execution survive.
+                        ends = range(30, p.busy_until + 1, 10)
+                        end = max(e for e in ends if mode == "failed" or e - 10 < execute)
+                        tails.append(end - t)
+                        heard = end >= 90
+                        ready = max(end, report)
+                        self.assertIsNone(p.take_correction(report - 1))
+                        if mode != "lost":
+                            self.assertTrue(p.acknowledge("ok", end, report))
+                            self.assertFalse(p.acknowledge("ok", end, report))
+                            if ready > report:
+                                self.assertIsNone(p.take_correction(ready - 1))
+                        result = p.take_correction(ready)
+                        self.assertEqual(result, "ok" if heard and mode != "lost" else None)
+                        if result:
+                            waits.append(ready - t)
+                        elif heard:
+                            missed += 1
+                        self.assertIsNone(p.take_correction(t + 100))
+                        self.assertIsNone(p.waiting)
+                self.assertEqual(len(tails), 320)
+                print(f"receipt={mode} n={len(tails)} tail_mean={sum(tails)/320:.3f} "
+                      f"tail_p95={sorted(tails)[303]} tail_max={max(tails)} "
+                      f"corrections={len(waits)} missed={missed} "
+                      f"max_wait={max(waits, default=None)}")
+
+        def test_old_report_cannot_shorten_new_audio(self):
+            p = self._stopped_player(self._schedules()["steady"], 81)
+            self.assertFalse(p.acknowledge("ok", 85, 82))
+            self.assertFalse(p.acknowledge("other", 90, 82))
+            p.advance(83, self.event("new", "stamina.low", 83))
+            self.assertTrue(p.submit("new", "fresh", 84))
+            p.refill(90, 4)
+            self.assertEqual(p.busy_until, 130)
+            self.assertFalse(p.acknowledge("ok", 90, 91))
+            self.assertEqual(p.busy_until, 130)
+            self.assertIsNone(p.take_correction(130))
+
+        def test_report_at_expiry_cannot_restore_correction(self):
+            p = self._stopped_player(self._schedules()["steady"], 81)
+            self.assertTrue(p.acknowledge("ok", 90, 181))
+            self.assertIsNone(p.take_correction(181))
 
     unittest.main(verbosity=2)
