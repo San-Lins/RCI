@@ -35,3 +35,7 @@
 {"id":"demo:4","session":"demo","source":"clv","type":"stream.anchor","revision":4,"observed_ms":160,"received_ms":160,"expires_ms":410,"gap":false,"features":[0.1,0,0.1],"confidence":1,"reason":null,"evidence":["demo/frame/4"]}
 {"id":"demo:5","session":"demo","source":"clv","type":"clv.motion","revision":5,"observed_ms":200,"received_ms":200,"expires_ms":450,"gap":false,"features":[0.1,0,0.1],"confidence":1,"reason":null,"evidence":["demo/frame/5"]}
 ```
+
+## 2026-12-17 · CLV-01 补充验证 · 进行中
+
+- 基于 prototype/continuous-state-v1 的 856b743 导出器，已核对 JEPA 新增的 events 消费测试。本轮只改 rci/clv/state.py。在 GitHub 托管合成检查中以临时目录加载固定版 PyAV 二进制包，生成带和不带 B 帧的合成 H.264 码流，比较同一输入关闭/开启矢量的完整解码、两次导出及回放。暂未运行。无用户录屏，不改共享工作流。
