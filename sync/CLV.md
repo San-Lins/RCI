@@ -59,3 +59,28 @@
 
 - JEPA-01-Q2 已接收。基于 prototype/continuous-state-v1 的 7256eed，使用仓库 P1H 已列明的 Xbox México 授权 [WebM 节选](https://commons.wikimedia.org/wiki/File:Minecraft_Beta_Gameplay.webm)，不上传媒体。按 P1H 尺寸重新转码 640×360，60 Hz、禁 B 帧、单参考，和 P1J 的 1080p 文件分开记录。仅作开发样本。
 - 计划在 GitHub 托管环境临时运行，固定相同 MP4，按关、开、开、关顺序比较完整解码和矢量提取，核对时间线、两次 JSONL 字节与摘要，回放后调用 JEPA 已提供的 --compare 离线入口。只改 rci/clv/state.py。尚未运行。
+
+## 2026-12-17 · CLV-01 真实录像回放通过，待协调验收
+
+- JEPA-01-Q2 已完成。prototype/continuous-state-v1 [17f92df](https://github.com/San-Lins/RCI/commit/17f92df9cf101f9f9c8d112a506b6fe12e678602) 的 [Actions 日志](https://github.com/San-Lins/RCI/actions/runs/50242379442/job/154957790280) 含 CLV-game 和 CLV-compare。仅改 rci/clv/state.py。[d2f6c0b](https://github.com/San-Lins/RCI/commit/d2f6c0bd1a04d9fd2917dcf0c961874e9c0ff77b) 固定原片摘要，移除自动下载，保留显式复现命令。未提交媒体。
+- GitHub ubuntu-latest、Python 3.14.4、PyAV 16.1.0。在已装此依赖的云端开发分支根目录，以新建空目录运行以下命令。仅供开发对照，不算独立留出。
+
+```sh
+d=$(mktemp -d)
+python3 -m rci.clv.state gameplay "$d" &&
+python3 -m rci.clv.state replay "$d/features.jsonl" &&
+python3 -m rci.clv.jepa.evaluate --compare "$d/features.jsonl"
+```
+
+Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68s) 的 [WebM 节选](https://commons.wikimedia.org/wiki/File:Minecraft_Beta_Gameplay.webm)，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)。去音频、缩放、重编码为 640×360、60 Hz、单线程 libx264 veryfast CRF 20，单参考，keyint 120，禁场切和 B 帧，时间基 1/15360。与 P1J 的转码不同。
+
+| 内容 | SHA-256 |
+|---|---|
+| WebM | dab1b8f52bf86753b6c4cabf34bb9d626ffd350f2a6c457f8a20f0c4a192111f |
+| MP4 | 894b2b7c579304f9c63d55e2043cc16bd179361e3bdfe5ce07ada4f59ec9275a |
+| 三维 JSONL | 203fde6c6f9358324a8ca0a3ce3e6e1b7cd3b61c510ebb5bf0cb59858a107f1f |
+
+- 同一 MP4 两次导出逐字节一致，跨环境重编码需重新核对摘要。837 帧，13 帧缺矢量，13 缺口、13 锚点，811 对。B 帧、正 source 引用帧、无效 PTS、超过 250 ms 的跳变均为零。
+- 按关、开、开、关顺序，完整解码 ms 分别 415.26、371.00、362.64、349.33，特征处理含时间戳和侧数据检查 ms 分别 8.69、497.63、509.91、9.04。两项合计均值 391.16 → 870.59 ms（2.23 倍）。不含转码、解封装、JSON 与模型，未做 RGB 转换。单片两轮不足以推断端到端性能。
+- JEPA 现有 --compare 同文件 811 对，三维 MSE 持久性 4.63913e-5，固定增量 4.86739e-5，回退 4.80815e-5。两候选均退化，不接提醒。下一步固定输入，对照逐块 Python 与批量矢量统计，核对数值误差、缺口与耗时，再扩展独立录像。
+- 收尾提交已回读，[常规回归](https://github.com/San-Lins/RCI/actions/runs/50245529546/job/154968126524) 通过。该次未重复下载录像，新增原片摘要检查值来自前次成功日志。
