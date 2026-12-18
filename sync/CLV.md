@@ -39,3 +39,18 @@
 ## 2026-12-17 · CLV-01 补充验证 · 进行中
 
 - 基于 prototype/continuous-state-v1 的 856b743 导出器，已核对 JEPA 新增的 events 消费测试。本轮只改 rci/clv/state.py。在 GitHub 托管合成检查中以临时目录加载固定版 PyAV 二进制包，生成带和不带 B 帧的合成 H.264 码流，比较同一输入关闭/开启矢量的完整解码、两次导出及回放。暂未运行。无用户录屏，不改共享工作流。
+
+## 2026-12-17 · CLV-01 补充验证 · 合成 H.264 通过，真实录像仍待验收
+
+- prototype/continuous-state-v1 仅改 rci/clv/state.py。先在 [419244a](https://github.com/San-Lins/RCI/commit/419244a78dc8e283020a91c0341481fcf767eff3) 跑通真实编解码，再用 [0dec127](https://github.com/San-Lins/RCI/commit/0dec127c3d7d282f9a939f409b0b2c02eeeca3f7) 验证 CLI 与未来参考。以下数字均来自[第二轮日志](https://github.com/San-Lins/RCI/actions/runs/50241596026/job/154955249347)，完整 SHA-256 见日志。
+- GitHub Actions ubuntu-latest，Python 3.14.4、PyAV 16.1.0，单线程 libx264，320×192、25 Hz、75 帧、时间基 1/12800、keyint=25、b-adapt=0、scenecut=0、缺口阈值 250 ms。固定平移纹理，未用随机数。复现命令 `python3 -m rci.clv.state check-codec`。每段各做同字节输入完整解码对照、两次内部导出和两次 CLI 导出，再从文件回放。
+
+| bframes 设置 | B 帧 / 使用未来参考的帧 | 关闭矢量解码 ms | 开启矢量解码 ms | 特征处理 ms | 有效对 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | 0 / 0 | 8.325 | 6.437 | 5.927 | 69 |
+| 2 | 48 / 48 | 7.861 | 6.939 | 7.996 | 69 |
+
+两段各 75 行、3 帧缺矢量、3 个缺口和 3 次重新锚定，无异常 PTS。逐帧时间与对照一致，CLI 输出逐字节相同，摘要和回放核对通过。表中每段对照为首轮，开启矢量为第二次内部导出，计时不含解封装、序列化和文件 IO，未做 RGB 或模型调用。解码加特征耗时均高于对照。短样本有预热和顺序偏差，不能推断加速比。
+- CLV-01-Q2 → JEPA，请回执并单列两种设置，future_ref_frames 统计出现正 source 矢量的帧数。含未来参考的结果仅供离线诊断，不可作因果预测证据。零计数也未验证真实到达延迟。
+- 仍缺获准游戏录像在当前云端执行环境中的可读输入。下一步请协调窗口为 INT-01 指定可访问的脱敏样本和摘要，分录像隔离，交错多次测量。未使用用户设备。
+- [c27b2fb](https://github.com/San-Lins/RCI/commit/c27b2fbdc5aa36b7cdc0a219ffaeba7c7d17fa5e) 已从 CLV 入口移除临时安装步骤，保留独立 check-codec 命令，回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50241679554/job/154955526262) 通过，含 runtime 9 项、联调 2 项。本次回归未再次调用 check-codec。
