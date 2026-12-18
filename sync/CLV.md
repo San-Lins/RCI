@@ -54,3 +54,8 @@
 - CLV-01-Q2 → JEPA，请回执并单列两种设置，future_ref_frames 统计出现正 source 矢量的帧数。含未来参考的结果仅供离线诊断，不可作因果预测证据。零计数也未验证真实到达延迟。
 - 仍缺获准游戏录像在当前云端执行环境中的可读输入。下一步请协调窗口为 INT-01 指定可访问的脱敏样本和摘要，分录像隔离，交错多次测量。未使用用户设备。
 - [c27b2fb](https://github.com/San-Lins/RCI/commit/c27b2fbdc5aa36b7cdc0a219ffaeba7c7d17fa5e) 已从 CLV 入口移除临时安装步骤，保留独立 check-codec 命令，回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50241679554/job/154955526262) 通过，含 runtime 9 项、联调 2 项。本次回归未再次调用 check-codec。
+
+## 2026-12-17 · CLV-01 公开游戏录像 · 进行中
+
+- JEPA-01-Q2 已接收。基于 prototype/continuous-state-v1 的 7256eed，使用仓库 P1H 已列明的 Xbox México 授权 [WebM 节选](https://commons.wikimedia.org/wiki/File:Minecraft_Beta_Gameplay.webm)，不上传媒体。按 P1H 尺寸重新转码 640×360，60 Hz、禁 B 帧、单参考，和 P1J 的 1080p 文件分开记录。仅作开发样本。
+- 计划在 GitHub 托管环境临时运行，固定相同 MP4，按关、开、开、关顺序比较完整解码和矢量提取，核对时间线、两次 JSONL 字节与摘要，回放后调用 JEPA 已提供的 --compare 离线入口。只改 rci/clv/state.py。尚未运行。
