@@ -13,21 +13,21 @@ from .evaluate import evaluate
 
 
 # 沿用 CLV 合成纹理编码设置，单独改变纹理和每帧平移步长。
-def clip(seed, velocities):
+def clip(seed, velocities, fps=25):
     """Encode deterministic moving luma texture, without an external recording."""
     from io import BytesIO
     import av
 
     output = BytesIO()
     with av.open(output, "w", format="mp4") as container:
-        stream = container.add_stream("libx264", rate=25)
+        stream = container.add_stream("libx264", rate=fps)
         stream.width, stream.height = 320, 192
         stream.pix_fmt = "yuv420p"
         stream.codec_context.thread_count = 1
-        stream.options = {"x264-params": f"bframes=0:b-adapt=0:keyint=25:scenecut=0"}
+        stream.options = {"x264-params": f"bframes=0:b-adapt=0:keyint={fps}:scenecut=0"}
         texture = bytes((x * (17 + 2*seed) ^ (x // 13) * (41+seed)) % 220 + 16 for x in range(320))
         position = 0
-        for i in range(150):
+        for i in range(6*fps):
             position += velocities[i % len(velocities)]
             frame = av.VideoFrame(320, 192, "yuv420p")
             frame.pts = i
@@ -60,8 +60,8 @@ TEST = {
 }
 
 
-def recording(seed, velocities, seen):
-    data = clip(seed, velocities)
+def recording(seed, velocities, seen, fps=25):
+    data = clip(seed, velocities, fps)
     sid = hashlib.sha256(data).hexdigest()
     if sid in seen:
         raise ValueError("duplicate recording")
@@ -70,7 +70,7 @@ def recording(seed, velocities, seen):
     samples = video_samples(BytesIO(data), stats)
     rows = list(events(samples, sid, 250, stats))
     counts = replay(map(json.dumps, rows))
-    assert stats["frames"] == 150 and counts["pairs"] > 0
+    assert stats["frames"] == 6*fps and counts["pairs"] > 0
     assert not stats["b_frames"] and not stats["future_ref_frames"]
     print("latent-input", seed, sid, json.dumps(counts))
     return rows, counts["pairs"]
