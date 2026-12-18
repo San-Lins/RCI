@@ -101,6 +101,94 @@ def trajectory():
     yield event(123, .11, "restart")
 
 
+class ResetPredictor(Predictor):
+    """只依据已计分的一步误差决定下一步是否回退。"""
+
+    def update(self, features, target):
+        if mse(self.predict(features), target) > mse(features, target):
+            self.delta = None
+            return
+        super().update(features, target)
+
+
+def compare(make_rows, synthetic=False):
+    # 每次重建输入迭代器，不预读目标。仅在比较时核对两次样本口径。
+    baseline = evaluate(make_rows(), Predictor, synthetic)
+    reset = evaluate(make_rows(), ResetPredictor, synthetic)
+    assert baseline["scores"].keys() == reset["scores"].keys()
+    for label, s in baseline["scores"].items():
+        candidate = reset["scores"][label]
+        assert (s["n"], s["hold_mse"]) == (candidate["n"], candidate["hold_mse"])
+        for key in ("model_mse", "predict_ns", "update_ns"):
+            s["reset_" + key] = candidate[key]
+    return baseline
+
+
+def stress():
+    for mode in ("turn", "stop", "alternate"):
+        for row in trajectory():
+            if row["revision"] > 100:
+                break
+            yield dict(row, session=mode, phase="warmup")
+        for i in range(1, 21):
+            value = {"turn": 100-i, "stop": 100, "alternate": 100-i%2}[mode]
+            label = "turn_first" if mode == "turn" and i == 1 else mode
+            yield event(100+i, value/100, label, session=mode)
+
+
+def check_reset():
+    original = compare(trajectory, True)
+    print("JEPA-reset", json.dumps(original))
+    scores = original["scores"]
+    for key in ("steady", "restart"):
+        assert scores[key]["model_mse"] == scores[key]["reset_model_mse"]
+    assert scores["reverse"]["reset_model_mse"] < scores["reverse"]["hold_mse"]
+    result = compare(stress, True)["scores"]
+    print("JEPA-stress", json.dumps(result))
+    first = result["turn_first"]
+    assert first["n"] == 1 and result["turn"]["n"] == 19
+    assert first["reset_model_mse"] == first["model_mse"] > first["hold_mse"]
+    assert result["stop"]["reset_model_mse"] > result["stop"]["hold_mse"]
+    assert result["alternate"]["reset_model_mse"] > result["alternate"]["hold_mse"]
+
+
+def codec_compare():
+    import hashlib
+    from io import BytesIO
+    from rci.clv.state import events, replay, synthetic_video, video_samples
+
+    for bf in (0, 2):
+        data = synthetic_video(bf)
+        sid = hashlib.sha256(data).hexdigest()
+        stats = {}
+        samples = video_samples(BytesIO(data), stats)
+        lines = [json.dumps(row, allow_nan=False)
+                 for row in events(samples, sid, 250, stats)]
+        expected = replay(lines)
+        report = compare(lambda: map(json.loads, lines))
+        assert report["scores"]["motion"]["n"] == expected["pairs"] > 0
+        assert bool(stats["b_frames"]) == bool(bf)
+        print("JEPA-codec", bf, sid, json.dumps(report))
+
+
+def hosted_compare():
+    """CLV 的临时依赖在上一进程结束时已删除，仅托管回放任务重新加载。"""
+    import os
+    import subprocess
+    import tempfile
+
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as target:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", target, "av==16.1.0"], check=True, timeout=60)
+        subprocess.run([sys.executable, "-m", "rci.clv.jepa.evaluate", "--codec"],
+                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
+
+
 def check():
     result = evaluate(trajectory(), synthetic=True)
     print("JEPA-01", json.dumps(result))
@@ -157,9 +245,20 @@ def check():
         raise AssertionError("invalid stream accepted")
 
 
+    check_reset()
+    hosted_compare()
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         check()
+    elif sys.argv[1:] == ["--codec"]:
+        codec_compare()
+    elif sys.argv[1:2] == ["--compare"] and len(sys.argv) == 3:
+        def read_rows():
+            with open(sys.argv[2], encoding="utf-8") as stream:
+                yield from map(json.loads, stream)
+        print(json.dumps(compare(read_rows), allow_nan=False))
     else:
         with open(sys.argv[1], encoding="utf-8") as stream:
             print(json.dumps(evaluate(map(json.loads, stream)), allow_nan=False))
