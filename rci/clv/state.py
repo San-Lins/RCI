@@ -619,12 +619,15 @@ def burst_trial(rows, pause, policy):
         if state.last and not state.gap:
             due = state.last["expires_ms"]
             if due <= now:
-                if policy == "original":
-                    out["stale_ms"] += now - due
-                else:
-                    if guard.tick(due) is None or not state.gap:
+                cleared = now
+                if policy != "original":
+                    scheduled = min(now, due + (30 if policy == "delayed" else 0))
+                    timeout = guard.tick(scheduled)
+                    if timeout is None or not state.gap:
                         raise AssertionError("timeout")
                     out["timeout"] += 1
+                    cleared = timeout["received_ms"]
+                out["stale_ms"] += cleared - due
         if policy != "original":
             guard.tick(now)
         for index, raw in enumerate(batch):
@@ -670,11 +673,13 @@ def burst_replay(data, stamps):
     for row in rows:
         row["expires_ms"] = row["observed_ms"] + 100
     for pause in (0, 50, 100, 250, 500):
-        results = [burst_trial(rows, pause, p) for p in ("original", "fifo", "latest")]
+        results = [burst_trial(rows, pause, p) for p in ("original", "fifo", "latest", "delayed")]
         print("CLV-burst", pause, json.dumps(results), flush=True)
         for result in results:
             if sum(result[k] for k in ("accepted", "skipped", "cutoff", "expired")) != 595:
                 raise AssertionError("unaccounted observations")
+        if results[3]["stale_ms"] != min(30, results[0]["stale_ms"]):
+            raise AssertionError("delayed expiry mismatch")
         if pause >= 100 and not (results[0]["stale_ms"] and results[1]["timeout"] == 1
                                  and results[2]["timeout"] == 1):
             raise AssertionError("missing timeout")
@@ -696,6 +701,9 @@ def check_window():
     assert window.deliver(fresh, 100) is None
     assert window.tick(190) is None
     assert window.deliver(dict(late, id="c"), 190) is None
+    delayed = window.tick(230)
+    assert delayed["observed_ms"] == 200 and delayed["received_ms"] == 230
+    assert window.tick(231) is None
 
 
 def racer(directory, paced=False, burst=False):
