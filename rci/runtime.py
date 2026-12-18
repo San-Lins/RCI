@@ -408,10 +408,149 @@ def _speech_demo(path):
     print(f"speech_demo rate={rate} recovery_ms={recovery} frames={len(data)//2} marks={marks}")
 
 
+class _AsyncSpeech:
+    """One control thread. Each pull commits one block to a synchronous sink.
+
+    Up to two jobs may run, with one replaceable request held by the caller.
+    Refreshing the same low condition preserves its spoken text.
+    """
+
+    def __init__(self, pool, synth):
+        self.runtime = Runtime()
+        self.pool, self.synth = pool, synth
+        self.retired = []
+        self.job = self.phase = None
+        self.audio = b""
+        self.offset = 0
+        self.confirmed = False
+        self.deadline = 0
+        self.discarded = 0
+        self.failures = 0
+
+    def _reset(self, phase=None):
+        if self.job is not None:
+            self.retired.append(self.job)
+        self.job = None
+        self.phase = phase
+        self.audio = b""
+        self.offset = 0
+        self.confirmed = False
+
+    def step(self, ms, samples, events=()):
+        rt = self.runtime
+        if rt.tick(ms) or (self.phase == "correction" and ms >= self.deadline):
+            self._reset()
+        for event in events:
+            previous = rt.order
+            actions = rt.ingest(event, ms)
+            if previous == rt.order:
+                continue
+            if event["type"] == "stream.gap":
+                self._reset()
+            elif "speak" in actions:
+                self._reset("claim")
+            elif "stop" in actions:
+                self._reset("correction" if self.confirmed else None)
+                self.deadline = event["expires_ms"]
+
+        # Never await cancelled work on the observation path.
+        pending = [job for job in self.retired if not job.done()]
+        self.discarded += len(self.retired) - len(pending)
+        self.retired = pending
+        if self.phase and not self.audio and self.job is None and len(pending) < 2:
+            self.job = self.pool.submit(self.synth, self.phase)
+        if self.job is not None and self.job.done():
+            job, self.job = self.job, None
+            try:
+                self.audio = job.result()
+                if not isinstance(self.audio, bytes) or not self.audio or len(self.audio) % 2:
+                    raise ValueError("invalid s16le")
+            except Exception:
+                self.failures += 1
+                self.audio = b""
+                self.phase = None
+
+        size = 2 * samples
+        chunk = self.audio[self.offset:self.offset + size]
+        emitted = self.phase if chunk else None
+        if chunk:
+            self.offset += len(chunk)
+            if self.offset == len(self.audio):
+                if self.phase == "claim":
+                    self.confirmed = True
+                    self.phase = "advice"
+                else:
+                    self.phase = None
+                self.audio = b""
+                self.offset = 0
+        return emitted, chunk.ljust(size, b"\0")
+
+
+def _mandarin_pcm(phase):
+    import io
+    import subprocess
+    import wave
+
+    text = {"claim": "体力不足。", "advice": "建议停下来休息一下。",
+            "correction": "体力已经恢复了。"}[phase]
+    data = subprocess.check_output(
+        ["espeak-ng", "-v", "cmn", "-s", "195", "--stdout", text], timeout=5)
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 22050):
+            raise ValueError("expected 22050 Hz mono s16le")
+        return wav.readframes(wav.getnframes())
+
+
+def _async_demo(path):
+    """Paced WAV sink. The observation clock is the output sample timeline."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    import wave
+
+    marks = {}
+    observed = 0
+    with ThreadPoolExecutor(max_workers=2) as pool, open(path, "xb") as f, wave.open(f, "wb") as out:
+        out.setparams((1, 2, 22050, 0, "NONE", "not compressed"))
+        player = _AsyncSpeech(pool, _mandarin_pcm)
+        start = time.monotonic()
+        for ms in range(0, 12000, 10):
+            time.sleep(max(0, start + ms / 1000 - time.monotonic()))
+            kind = "clv.motion"
+            if not ms:
+                kind = "stamina.low"
+            elif "advice" in marks and ms == marks["advice"] + 100:
+                kind = "stamina.recovered"
+                marks["stop"] = ms
+            event = _audio_event(str(ms), kind, ms)
+            samples = (ms + 10) * 22050 // 1000 - ms * 22050 // 1000
+            phase, block = player.step(ms, samples, [event])
+            observed += int(player.runtime.order[0] == ms)
+            if phase:
+                if "stop" in marks and phase != "correction":
+                    raise AssertionError("stale speech")
+                marks.setdefault(phase, ms)
+            out.writeframesraw(block)
+            if "correction" in marks and player.phase is None:
+                break
+        if (player.failures or list(marks) != ["claim", "advice", "stop", "correction"]
+                or player.phase is not None or observed != ms // 10 + 1):
+            raise AssertionError((marks, player.failures, observed))
+    with wave.open(str(path), "rb") as check:
+        check.setpos(marks["correction"] * 22050 // 1000)
+        suffix = check.readframes(check.getnframes())
+    expected = _mandarin_pcm("correction")
+    if not any(expected) or suffix != expected.ljust(len(suffix), b"\0"):
+        raise AssertionError("correction PCM mismatch")
+    print(f"async_demo observed={observed} marks_ms={marks}")
+
+
 if __name__ == "__main__":
     import sys
     import unittest
 
+    if len(sys.argv) == 3 and sys.argv[1] == "--async-demo":
+        _async_demo(sys.argv[2])
+        raise SystemExit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--speech-demo":
         _speech_demo(sys.argv[2])
         raise SystemExit(0)
@@ -995,9 +1134,113 @@ if __name__ == "__main__":
             import shutil
             import tempfile
             from pathlib import Path
+            import os
+            import subprocess
+            if (os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+                    and not shutil.which("espeak-ng")):
+                with tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    plan = subprocess.check_output(
+                        ["apt-get", "-s", "--no-install-recommends", "install", "espeak-ng"],
+                        text=True, env=dict(os.environ, LC_ALL="C"))
+                    packages = [line.split()[1] for line in plan.splitlines() if line.startswith("Inst ")]
+                    subprocess.run(["apt-get", "download", *packages], cwd=root, check=True, timeout=120)
+                    for package in root.glob("*.deb"):
+                        subprocess.run(["dpkg-deb", "-x", package, root], check=True)
+                    lib = next(root.glob("usr/lib/*/espeak-ng-data")).parent
+                    os.environ["LD_LIBRARY_PATH"] = f"{lib}:{lib}/pulseaudio"
+                    os.environ["ESPEAK_DATA_PATH"] = str(lib)
+                    os.environ["PATH"] = str(root / "usr/bin") + ":" + os.environ["PATH"]
+                    _speech_demo(root / "demo.wav")
+                    _async_demo(root / "async.wav")
+                return
             if not shutil.which("espeak-ng"):
                 self.skipTest("optional espeak-ng unavailable")
             with tempfile.TemporaryDirectory() as folder:
                 _speech_demo(Path(folder) / "demo.wav")
+                _async_demo(Path(folder) / "async.wav")
+
+        def test_blocked_synthesis_does_not_block_observations(self):
+            from concurrent.futures import ThreadPoolExecutor
+            from threading import Event
+
+            started, release = Event(), Event()
+
+            def synth(phase):
+                if not started.is_set():
+                    started.set()
+                    if not release.wait(5):
+                        raise TimeoutError
+                    return b"oo" * 10
+                return b"nn" * 20
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                p = _AsyncSpeech(pool, synth)
+                try:
+                    p.step(0, 10, [_audio_event("old", "stamina.low", 0)])
+                    old = p.job
+                    self.assertTrue(started.wait(2))
+                    for ms in range(1, 101):
+                        kind = "stamina.recovered" if ms == 50 else "clv.motion"
+                        self.assertEqual(p.step(ms, 1, [_audio_event(str(ms), kind, ms)]),
+                                         (None, bytes(2)))
+                        self.assertEqual(p.runtime.order[0], ms)
+                    self.assertFalse(old.done())
+                    _, first = p.step(101, 10, [_audio_event("new", "stamina.low", 101)])
+                    if p.job is not None:
+                        p.job.result(timeout=2)
+                        _, first = p.step(102, 10)
+                    self.assertEqual(first, b"nn" * 10)
+                finally:
+                    release.set()
+                self.assertEqual(old.result(timeout=2), b"oo" * 10)
+                self.assertEqual(p.step(103, 10), ("claim", b"nn" * 10))
+                self.assertEqual(p.discarded, 1)
+
+        def test_saturation_expiry_and_gap(self):
+            from concurrent.futures import Future
+            from unittest.mock import Mock
+
+            pool = Mock()
+            pool.submit.side_effect = lambda *_: Future()
+            p = _AsyncSpeech(pool, None)
+            for ms in range(10):
+                kind = "stamina.low" if ms % 2 == 0 else "stamina.recovered"
+                p.step(ms, 1, [_audio_event(str(ms), kind, ms)])
+            self.assertEqual(pool.submit.call_count, 2)
+            p.step(10, 1, [_audio_event("last", "stamina.low", 10, 5)])
+            p.retired[0].set_result(b"oo")
+            p.step(11, 1)
+            job = p.job
+            self.assertEqual(pool.submit.call_count, 3)
+            job.set_result(b"xx")
+            self.assertEqual(p.step(15, 1), (None, bytes(2)))
+            p.step(16, 1, [_audio_event("next", "stamina.low", 16)])
+            p.job.set_result(b"xx")
+            gap = _audio_event("gap", "stream.gap", 17)
+            self.assertEqual(p.step(17, 1, [gap]), (None, bytes(2)))
+
+        def test_late_advice_and_interrupted_correction(self):
+            from concurrent.futures import Future
+            from unittest.mock import Mock
+
+            pool = Mock()
+            pool.submit.side_effect = lambda *_: Future()
+            p = _AsyncSpeech(pool, None)
+            p.step(0, 1, [_audio_event("low", "stamina.low", 0)])
+            p.job.set_result(b"aa")
+            self.assertEqual(p.step(1, 1), ("claim", b"aa"))
+            p.step(2, 1)
+            advice = p.job
+            ok = _audio_event("ok", "stamina.recovered", 3)
+            p.step(3, 1, [ok, ok])
+            advice.set_result(b"bb")
+            p.job.set_result(b"cccc")
+            self.assertEqual(p.step(4, 1), ("correction", b"cc"))
+            new = _audio_event("new", "stamina.low", 5)
+            self.assertEqual(p.step(5, 1, [new]), (None, bytes(2)))
+            p.job.set_exception(RuntimeError("offline"))
+            self.assertEqual(p.step(6, 1), (None, bytes(2)))
+            self.assertEqual(p.failures, 1)
 
     unittest.main(verbosity=2)
