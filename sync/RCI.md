@@ -27,3 +27,10 @@
 ## 2026-12-17 · RCI-01 补充实验 · 进行中
 
 - prototype/continuous-state-v1 基于 206bc25，运行时沿用 5591a89。按上轮下一步，在 rci/runtime.py 内验证模拟播放积压、延迟 tick 和迟到音频，保持 v1 接口。尚未运行，不涉及实际设备或跨模块改动。
+
+## 2026-12-17 · RCI-01 补充实验 · 合成对照完成
+
+- prototype/continuous-state-v1 [7a05022](https://github.com/San-Lins/RCI/commit/7a05022aef3a217480f9c94105b526ed0e7e8f48) 仅在 rci/runtime.py 增加内部模拟播放队列和 4 项测试。已回读，v1 接口不变。
+- [GitHub Actions](https://github.com/San-Lins/RCI/actions/runs/50241412094/job/154954649229) 使用 Python 3.14.4。`python3 -m rci.runtime` 9/9，`python3 -m rci.replay -v` 2/2，CLV 与 JEPA 模块自检通过。
+- 同一合成序列，16 块排队，每块 10 ms，20 ms 起取音，100 ms 到期，调度器 135 ms 才检查。仅靠调度器时，100、110、120、130 ms 仍交付旧块，延迟 35 ms 清队，丢弃剩余 4 块。每次取音前调用 tick 时，到期恰逢取音，清队延迟 0 ms，丢弃 8 块，过期交付 0 块。另测恢复、断流、迟到音频与同刻停止再启动。
+- 串行虚拟时钟，无真实音频。23 ms 恢复时已交付的 20–30 ms 块仍可能残留 7 ms。清队不等于实际静音。无阻塞，建议下一轮扫描块长和到期相位，分开统计排队与已交付尾音。
