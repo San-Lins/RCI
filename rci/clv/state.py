@@ -774,24 +774,6 @@ def racer(directory, paced=False, burst=False):
         file.write(observations)
 
 
-def hosted_gameplay():
-    """Temporary hosted run of the Tux Racer experiment."""
-    import os
-    import subprocess
-    import sys
-    import tempfile
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "burst"],
-                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
-
-
 def check_offline():
     check_window()
     assert latency_summary(range(1_000_000, 21_000_000, 1_000_000)) == [10, 19, 20]
@@ -844,7 +826,6 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
-    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
