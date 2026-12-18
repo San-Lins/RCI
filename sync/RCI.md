@@ -163,3 +163,10 @@
 ## 2026-12-18 · RCI-01 补充实验 9 · 进行中
 
 - prototype/continuous-state-v1 起点 52e36d7。在 rci/runtime.py 增加有界后台合成和逐块取音。用阻塞合成、恢复、断流、超时和新提示测试旧结果隔离，另在托管环境临时运行中文异步 WAV 回放。保留 v1 与上轮离线入口。
+
+## 2026-12-18 · RCI-01 补充实验 9 · 后台中文合成验证完成
+
+- prototype/continuous-state-v1 仅修改 rci/runtime.py，保持 v1。新增 `python3 -m rci.runtime --async-demo new.wav`（需 espeak-ng，使用新路径）。两个工作线程，最多两个已提交任务和一个可替换请求。观察线程只取完成结果，恢复、断流、到期时让旧任务失效。已启动的任务可能继续运行，双槽占满时新语音须等待。
+- [e605a3d 云端实验](https://github.com/San-Lins/RCI/actions/runs/50264259254/job/155030240730) Ubuntu 26.04、Python 3.14.4、espeak-ng 1.52.0 cmn 195，22050 Hz 单声道 16 位，10 ms 分块。runtime 32/32，replay 2/2。后台分别按需合成提示、建议、更正，合成观测 284/284 处理。WAV 时间线 10 ms 提示、1100 ms 建议、1200 ms 注入恢复并停止、1210 ms 写入更正首块。回读更正段与独立合成结果逐字节一致。另用线程屏障阻塞旧任务，100 次观测均推进，新提示先返回，释放后旧音频被丢弃。另测饱和、重复、到期、断流和合成失败。
+- [e0e44e6](https://github.com/San-Lins/RCI/commit/e0e44e64080805f08c6e181735e3cf0c3ca88ef9) 只移除本次临时依赖下载，已回读。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50264331617/job/155030482310) `python3 -m rci.runtime` 31 通过，1 项可选语音测试跳过，`python3 -m rci.replay -v` 2/2。
+- 单次按样本时间推进的文件输出，10 ms 为块间隔，未测实际可听延迟或墙钟抖动。以整句片段返回，未接大模型和设备回执。下一步分离输出阻塞，实测慢写入及双任务占满时的观测间隔和更正等待时间。
