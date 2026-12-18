@@ -48,6 +48,44 @@ class Runtime:
         return actions
 
 
+class _PlaybackSimulation:
+    """Serialized virtual callbacks. Each pull hands off one indivisible block.
+
+    A low-to-low refresh keeps the same spoken warning. Only synthesis
+    results based on the latest observation may add more blocks.
+    """
+
+    def __init__(self, runtime, capacity=16):
+        from collections import deque
+
+        self.runtime = runtime
+        self.pending = deque()
+        self.capacity = capacity
+        self.stops = []
+
+    def advance(self, now_ms, event=None):
+        actions = (self.runtime.tick(now_ms) if event is None
+                   else self.runtime.ingest(event, now_ms))
+        if "stop" in actions:
+            self.stops.append((now_ms, len(self.pending)))
+            self.pending.clear()
+        return actions
+
+    def submit(self, basis_id, block, now_ms):
+        if not self.runtime.accept_result(basis_id, now_ms):
+            return False
+        if len(self.pending) >= self.capacity:
+            return False
+        self.pending.append(block)
+        return True
+
+    def pull(self, now_ms, *, check_deadline=True):
+        # Disable only for the delayed scheduler control experiment.
+        if check_deadline:
+            self.advance(now_ms)
+        return self.pending.popleft() if self.pending else None
+
+
 if __name__ == "__main__":
     import unittest
 
@@ -122,5 +160,68 @@ if __name__ == "__main__":
             self.assertEqual(self.at(100), [])
             self.assertEqual(self.at(160), ["stop"])
             self.assertEqual(self.at(161), [])
+
+        def test_delayed_scheduler_with_backlog(self):
+            # 10 ms blocks, expiry 100, next scheduler tick 135.
+            for guarded in (False, True):
+                with self.subTest(check_deadline=guarded):
+                    player = _PlaybackSimulation(Runtime())
+                    self.assertEqual(player.advance(12, self.low), ["speak"])
+                    for i in range(16):
+                        self.assertTrue(player.submit("low", i, 15))
+                    self.assertFalse(player.submit("low", 16, 15))
+                    played = []
+                    for ms in sorted([*range(20, 161, 10), 135]):
+                        if ms == 135:
+                            player.advance(ms)
+                            continue
+                        block = player.pull(ms, check_deadline=guarded)
+                        if block is not None:
+                            played.append((ms, block))
+                    self.assertEqual(played[:8], [(20 + 10*i, i) for i in range(8)])
+                    stale = [ms for ms, _ in played if ms >= 100]
+                    self.assertEqual(stale, [] if guarded else [100, 110, 120, 130])
+                    self.assertEqual(player.stops, [(100, 8)] if guarded else [(135, 4)])
+                    self.assertFalse(player.pending)
+                    print(f"guard={guarded} stale_blocks={len(stale)} "
+                          f"flush_delay_ms={player.stops[0][0] - 100} "
+                          f"discarded={player.stops[0][1]}")
+
+        def test_recovery_mid_block_and_late_audio(self):
+            player = _PlaybackSimulation(self.rt)
+            for block in ("first", "second", "third"):
+                self.assertTrue(player.submit("low", block, 15))
+            self.assertEqual(player.pull(20), "first")
+            # The first block is already outside the queue until 30 ms.
+            recovered = self.event("ok", "stamina.recovered", 23)
+            self.assertEqual(player.advance(23, recovered), ["stop"])
+            self.assertEqual(player.advance(24, recovered), [])
+            self.assertEqual(player.stops, [(23, 2)])
+            self.assertIsNone(player.pull(30))
+            fresh = self.event("new", "stamina.low", 35)
+            self.assertEqual(player.advance(35, fresh), ["speak"])
+            self.assertFalse(player.submit("low", "late", 36))
+            self.assertTrue(player.submit("new", "fresh", 37))
+            self.assertEqual(player.pull(40), "fresh")
+            self.assertIsNone(player.pull(50))
+
+        def test_gap_flushes_before_anchor(self):
+            player = _PlaybackSimulation(self.rt)
+            self.assertTrue(player.submit("low", "queued", 15))
+            self.assertEqual(player.advance(20, self.event("g", "stream.gap", 20)), ["stop"])
+            self.assertFalse(player.submit("low", "late", 21))
+            player.advance(30, self.event("a", "stream.anchor", 30))
+            self.assertIsNone(player.pull(40))
+            self.assertEqual(player.stops, [(20, 1)])
+
+        def test_expiry_and_restart_in_one_callback(self):
+            player = _PlaybackSimulation(self.rt)
+            self.assertTrue(player.submit("low", "old", 15))
+            new = self.event("new", "stamina.low", 100)
+            self.assertEqual(player.advance(100, new), ["stop", "speak"])
+            self.assertEqual(player.stops, [(100, 1)])
+            self.assertFalse(player.submit("low", "late", 101))
+            self.assertTrue(player.submit("new", "fresh", 102))
+            self.assertEqual(player.pull(110), "fresh")
 
     unittest.main(verbosity=2)
