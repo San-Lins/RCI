@@ -995,25 +995,6 @@ if __name__ == "__main__":
             import shutil
             import tempfile
             from pathlib import Path
-            import os
-            import subprocess
-            if (os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
-                    and not shutil.which("espeak-ng")):
-                with tempfile.TemporaryDirectory() as folder:
-                    root = Path(folder)
-                    plan = subprocess.check_output(
-                        ["apt-get", "-s", "--no-install-recommends", "install", "espeak-ng"],
-                        text=True, env=dict(os.environ, LC_ALL="C"))
-                    packages = [line.split()[1] for line in plan.splitlines() if line.startswith("Inst ")]
-                    subprocess.run(["apt-get", "download", *packages], cwd=root, check=True, timeout=120)
-                    for package in root.glob("*.deb"):
-                        subprocess.run(["dpkg-deb", "-x", package, root], check=True)
-                    lib = next(root.glob("usr/lib/*/espeak-ng-data")).parent
-                    os.environ["LD_LIBRARY_PATH"] = f"{lib}:{lib}/pulseaudio"
-                    os.environ["ESPEAK_DATA_PATH"] = str(lib)
-                    os.environ["PATH"] = str(root / "usr/bin") + ":" + os.environ["PATH"]
-                    _speech_demo(root / "demo.wav")
-                return
             if not shutil.which("espeak-ng"):
                 self.skipTest("optional espeak-ng unavailable")
             with tempfile.TemporaryDirectory() as folder:
