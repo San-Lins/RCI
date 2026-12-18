@@ -9,6 +9,7 @@ python -m rci.clv.state gameplay EMPTY_DIRECTORY  # download public P1H excerpt
 
 python -m rci.clv.state benchmark EMPTY_DIRECTORY  # requires NumPy and PyAV
 python -m rci.clv.state racer EMPTY_DIRECTORY  # public Tux Racer P50/P95 check
+python -m rci.clv.state paced  # public Tux Racer DTS-paced decode, PyAV only
 Use export --batch for opt-in NumPy reduction (floating point rounding can differ).
 Consume outputs only on success. Positive MV source indicates a future
 reference. Keep such recordings separate from causal prediction tests.
@@ -482,7 +483,81 @@ def gameplay(directory, compare=False):
     print("CLV-game", json.dumps(result), flush=True)
 
 
-def racer(directory):
+def latency_summary(values):
+    """Nearest-rank P50/P95/max, nanoseconds in, milliseconds out."""
+    ordered = sorted(values)
+    return [round(ordered[(len(ordered)*p + 99)//100 - 1] / 1e6, 4)
+            for p in (50, 95, 100)] if ordered else []
+
+
+def paced_replay(data, stamps, bf):
+    """DTS-paced, single-thread decode. Match each displayed PTS to its packet."""
+    import hashlib
+    from io import BytesIO
+    import json
+    from time import perf_counter_ns as clock, sleep
+    import av
+
+    pending, seen, displayed = {}, set(), []
+    late, calls, wall, advance, ahead, tail = [], [], [], [], [], []
+    first = last = frontier = None
+    b_count = 0
+    with av.open(BytesIO(data)) as container:
+        stream = container.streams.video[0]
+        codec = stream.codec_context
+        codec.thread_count = 1
+        codec.options = {**codec.options, "flags2": "+export_mvs"}
+        for packet in container.demux(stream):
+            flush = packet.size == 0
+            if not flush:
+                if packet.pts is None or packet.dts is None:
+                    raise ValueError("missing packet timestamp")
+                pts = packet.pts * packet.time_base
+                dts = packet.dts * packet.time_base
+                if pts in seen or (last is not None and dts <= last):
+                    raise ValueError("duplicate PTS or non-increasing DTS")
+                if first is None:
+                    first, epoch = dts, clock()
+                last = dts
+                seen.add(pts)
+                frontier = pts if frontier is None else max(frontier, pts)
+                deadline = epoch + round((dts - first) * 1_000_000_000)
+                remaining = deadline - clock()
+                if remaining > 0:
+                    sleep(remaining / 1e9)
+            start = clock()
+            frames = packet.decode()
+            end = clock()
+            if not flush:
+                pending[pts] = (start, dts)
+                late.append(max(0, start - deadline))
+                calls.append(end - start)
+            for frame in frames:
+                stamp = frame.pts * frame.time_base
+                if frame.is_corrupt or stamp not in pending:
+                    raise ValueError("unmatched output")
+                sent, origin = pending.pop(stamp)
+                displayed.append(stamp)
+                b_count += int(frame.pict_type == av.video.frame.PictureType.B)
+                if flush:
+                    tail.append((end - sent) / 1e6)
+                else:
+                    wall.append(end - sent)
+                    advance.append(round((last - origin) * 1_000_000_000))
+                    ahead.append(round((frontier - stamp) * 1_000_000_000))
+    if (pending or displayed != stamps or len(stamps) != 600 or
+            bool(b_count) != bool(bf) or not wall or
+            (not bf and (any(advance) or any(ahead))) or
+            (bf and (not any(advance) or not any(ahead)))):
+        raise ValueError("incomplete or unexpected reordering")
+    metrics = dict(schedule=late, decode=calls, packet_to_output=wall,
+                   dts_advance=advance, pts_lookahead=ahead)
+    print("CLV-paced", json.dumps(dict(sha256=hashlib.sha256(data).hexdigest(),
+          b_frames=b_count, packets=len(calls), steady=len(wall), flush_ms=tail,
+          ms={k: latency_summary(v) for k, v in metrics.items()})), flush=True)
+
+
+def racer(directory, paced=False):
     """Sunspire Studios, Tux Racer, Ingo's Speedway (GPL-2.0-or-later).
     https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm
     Temporary, silent 640x360 transcodes. Save only no-B scalar observations.
@@ -535,14 +610,38 @@ def racer(directory):
                 dst.mux(packet)
         data = output.getvalue()
         print("CLV-rate", rate, stamps[-1], flush=True)
+        if paced:
+            paced_replay(data, stamps, bf)
+            continue
         payload = benchmark(data, hashlib.sha256(data).hexdigest(), 600, bool(bf), stamps)
         if not bf:
             observations = payload
+    if paced:
+        return
     with (Path(directory) / "racer.jsonl").open("xb") as file:
         file.write(observations)
 
 
+def hosted_gameplay():
+    """Temporary hosted run of the Tux Racer experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "paced"],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
+
+
 def check_offline():
+    assert latency_summary(range(1_000_000, 21_000_000, 1_000_000)) == [10, 19, 20]
     import json
     from fractions import Fraction
     from types import SimpleNamespace
@@ -573,6 +672,9 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[1:] == ["paced"]:
+        racer(None, paced=True)
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "racer":
         racer(sys.argv[2])
         sys.exit(0)
@@ -586,6 +688,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
