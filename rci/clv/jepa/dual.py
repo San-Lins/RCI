@@ -84,7 +84,7 @@ def measure(blocks, method):
                 match = [j for j in edges if START <= j < end]
                 counts["trials"] += 1
                 counts["control_hits"] += control
-                counts["lost"] += bool(control and not match
+                counts["lost"] += int(control and not match)
                 counts["duplicates"] += max(0, len(match)-1)
                 counts["late"] += sum(j >= end for j in edges)
                 counts["late_control"] += sum(j >= end for j in bg)
