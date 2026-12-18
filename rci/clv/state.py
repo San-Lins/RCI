@@ -601,7 +601,67 @@ class FeatureWindow:
         return self.state.observe(row)
 
 
-def burst_trial(rows, pause, policy):
+def batch_tail(trace):
+    """At equal delivery time, retain only the final accepted state for action."""
+    from itertools import groupby
+    return [list(group)[-1] for _, group in groupby(trace, key=lambda item: item[0])]
+
+
+def pulse_score(trace, evidence, start, stop, delay):
+    """Ground truth labels affect scoring only, never admission or batching."""
+    retained = any(start <= t < stop for _, t in evidence)
+    first = next((now for now, t in trace if start <= t < stop), None)
+    if first is None:
+        return "miss", retained
+    if not retained or first < start:
+        raise AssertionError("invalid trace")
+    return ("timely" if first + delay < stop else "late"), retained
+
+
+def pulse_replay(rows):
+    import json
+
+    if any(row["gap"] for row in rows[149:189]):
+        raise ValueError("pulse region must have continuous observations")
+    clock = [row["observed_ms"] for row in rows]
+    for pause in (0, 50, 100, 250, 500):
+        fifo, latest = [], []
+        burst_trial(rows, pause, "fifo", fifo)
+        burst_trial(rows, pause, "latest", latest)
+        tail = batch_tail(fifo)
+        if tail != latest:
+            raise AssertionError("trace mismatch on continuous burst")
+        for name, action, evidence in (("fifo", fifo, fifo), ("latest", latest, latest),
+                                       ("split", tail, fifo)):
+            for delay in (0, 10):
+                totals = dict(timely=0, late=0, miss=0, retained=0)
+                by_width = {}
+                for width in (1, 2, 4, 8):
+                    counts = dict.fromkeys(totals, 0)
+                    for index in range(150, 180):
+                        result, kept = pulse_score(action, evidence, clock[index],
+                                                   clock[index + width], delay)
+                        counts[result] += 1
+                        counts["retained"] += int(kept)
+                    by_width[width] = list(counts.values())
+                    for key in totals:
+                        totals[key] += counts[key]
+                if pause == 0 and totals["timely"] != 120:
+                    raise AssertionError("control failed")
+                print("CLV-pulse", pause, name, delay, json.dumps([totals, by_width]))
+
+
+def check_pulse():
+    group = [(50, 10), (50, 30), (50, 50)]
+    last = batch_tail(group)
+    assert pulse_score(group, group, 10, 30, 0) == ("late", True)
+    assert pulse_score(last, last, 10, 30, 0) == ("miss", False)
+    assert pulse_score(last, group, 10, 30, 0) == ("miss", True)
+    assert pulse_score(last, group, 50, 60, 9) == ("timely", True)
+    assert pulse_score(last, group, 50, 60, 10) == ("late", True)
+
+
+def burst_trial(rows, pause, policy, trace=None):
     from itertools import groupby
 
     release = 2500 + pause
@@ -646,6 +706,8 @@ def burst_trial(rows, pause, policy):
             if accepted and expired:
                 raise AssertionError("stale delivery")
             if accepted and not gap:
+                if trace is not None:
+                    trace.append((now, accepted["observed_ms"]))
                 out["accepted"] += 1
                 if now >= release and out["first_age"] is None:
                     out["first_age"] = now - row["observed_ms"]
@@ -672,6 +734,7 @@ def burst_replay(data, stamps):
         raise ValueError("unexpected racer features")
     for row in rows:
         row["expires_ms"] = row["observed_ms"] + 100
+    pulse_replay(rows)
     for pause in (0, 50, 100, 250, 500):
         results = [burst_trial(rows, pause, p) for p in ("original", "fifo", "latest", "delayed")]
         print("CLV-burst", pause, json.dumps(results), flush=True)
@@ -774,7 +837,26 @@ def racer(directory, paced=False, burst=False):
         file.write(observations)
 
 
+def hosted_gameplay():
+    """Temporary hosted run of the Tux Racer experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "burst"],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
+
+
 def check_offline():
+    check_pulse()
     check_window()
     assert latency_summary(range(1_000_000, 21_000_000, 1_000_000)) == [10, 19, 20]
     import json
@@ -826,6 +908,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
