@@ -86,6 +86,49 @@ class _PlaybackSimulation:
         return self.pending.popleft() if self.pending else None
 
 
+class _SpeechSimulation(_PlaybackSimulation):
+    """One outstanding block, no device buffering. A marked block ends a claim."""
+
+    def __init__(self, runtime, block_ms):
+        super().__init__(runtime)
+        self.block_ms = block_ms
+        self.busy_until = 0
+        self.claim_end = None
+        self.candidate = None
+
+    def advance(self, now_ms, event=None):
+        previous = self.runtime.order
+        actions = super().advance(now_ms, event)
+        # Only accepted observations move order. A tick alone proves no recovery.
+        if self.runtime.order != previous:
+            kind = event["type"]
+            if kind in ("stream.gap", "stamina.low"):
+                self.candidate = None
+            if (kind == "stamina.recovered" and "stop" in actions
+                    and self.claim_end is not None and self.claim_end <= now_ms):
+                self.candidate = (event["id"], event["expires_ms"])
+        if "stop" in actions:
+            self.claim_end = None
+        return actions
+
+    def take_correction(self, now_ms):
+        """Consume the recovery evidence once, without issuing a v1 action."""
+        candidate, self.candidate = self.candidate, None
+        if candidate and now_ms < candidate[1]:
+            return candidate[0]
+        return None
+
+    def render(self, now_ms):
+        if now_ms < self.busy_until:
+            raise ValueError("previous block still playing")
+        block = self.pull(now_ms)
+        if block is not None:
+            self.busy_until = now_ms + self.block_ms
+            if block == "claim_end" and self.claim_end is None:
+                self.claim_end = self.busy_until
+        return block
+
+
 if __name__ == "__main__":
     import unittest
 
@@ -223,5 +266,74 @@ if __name__ == "__main__":
             self.assertFalse(player.submit("low", "late", 101))
             self.assertTrue(player.submit("new", "fresh", 102))
             self.assertEqual(player.pull(110), "fresh")
+
+        def test_block_phase_sweep(self):
+            from math import ceil
+
+            for size in (5, 10, 20, 40):
+                for recovery in (False, True):
+                    tails, delays = [], []
+                    for phase in range(size):
+                        player = _SpeechSimulation(Runtime(), size)
+                        invalid = 60 + phase
+                        low = dict(self.low, expires_ms=100 if recovery else invalid)
+                        self.assertEqual(player.advance(12, low), ["speak"])
+                        for i in range(4):
+                            self.assertTrue(player.submit("low", i, 15))
+                        self.assertEqual(player.render(60 - size), 0)
+                        if phase:
+                            self.assertEqual(player.render(60), 1)
+                        if recovery:
+                            event = self.event("ok", "stamina.recovered", invalid)
+                            self.assertEqual(player.advance(invalid, event), ["stop"])
+                        boundary = 60 + size if phase else 60
+                        self.assertIsNone(player.render(boundary))
+                        self.assertEqual(len(player.stops), 1)
+                        tails.append(max(0, player.busy_until - invalid))
+                        delays.append(player.stops[0][0] - invalid)
+                    self.assertEqual(sorted(tails), list(range(size)))
+                    self.assertEqual(delays, [0] * size if recovery else tails)
+                    print(f"block_ms={size} recovery={recovery} n={len(tails)} "
+                          f"tail_mean_ms={sum(tails)/size} "
+                          f"tail_p95_ms={sorted(tails)[ceil(.95*size)-1]} "
+                          f"tail_max_ms={max(tails)} flush_max_ms={max(delays)}")
+
+        def test_claim_completion_controls_correction(self):
+            for marker, when, expected in (("intro", 35, None), ("claim_end", 29, None),
+                                           ("claim_end", 30, "ok"), ("claim_end", 35, "ok")):
+                with self.subTest(marker=marker, recovery=when):
+                    player = _SpeechSimulation(Runtime(), 10)
+                    player.advance(12, self.low)
+                    player.submit("low", marker, 15)
+                    player.submit("low", "claim_end", 16)
+                    self.assertEqual(player.render(20), marker)
+                    if when > 30:
+                        self.assertEqual(player.render(30), "claim_end")
+                    recovered = self.event("ok", "stamina.recovered", when)
+                    self.assertEqual(player.advance(when, recovered), ["stop"])
+                    self.assertEqual(player.advance(when, recovered), [])
+                    self.assertEqual(player.take_correction(when), expected)
+                    self.assertIsNone(player.take_correction(when + 1))
+
+        def test_no_stale_or_unverified_correction(self):
+            for reason in ("expiry", "gap", "prediction", "new_low", "late", "gap_after"):
+                with self.subTest(reason=reason):
+                    player = _SpeechSimulation(Runtime(), 10)
+                    player.advance(12, self.low)
+                    player.submit("low", "claim_end", 15)
+                    player.render(20)
+                    recovered = self.event("ok", "stamina.recovered", 35)
+                    if reason == "expiry":
+                        player.advance(100)
+                    elif reason == "gap":
+                        player.advance(35, self.event("g", "stream.gap", 35))
+                    elif reason == "prediction":
+                        player.advance(35, dict(recovered, predicted=True))
+                    else:
+                        player.advance(35, recovered)
+                        if reason != "late":
+                            kind = "stamina.low" if reason == "new_low" else "stream.gap"
+                            player.advance(40, self.event("change", kind, 40))
+                    self.assertIsNone(player.take_correction(135 if reason == "late" else 100))
 
     unittest.main(verbosity=2)
