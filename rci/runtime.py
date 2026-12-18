@@ -314,7 +314,10 @@ if __name__ == "__main__":
                           f"tail_max_ms={max(tails)} flush_max_ms={max(delays)}")
 
         def test_claim_completion_controls_correction(self):
-            for marker, when, expected in (("intro", 35, None), ("claim_end", 29, "ok"),
+            # With an intro, the claim is handed off at 30 ms only if still valid
+            # in this replay (recovery wins the tie at 30).
+            for marker, when, expected in (("intro", 29, None), ("intro", 30, None),
+                                           ("intro", 35, "ok"), ("claim_end", 29, "ok"),
                                            ("claim_end", 30, "ok"), ("claim_end", 35, "ok")):
                 with self.subTest(marker=marker, recovery=when):
                     player = _SpeechSimulation(Runtime(), 10)
