@@ -133,3 +133,20 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 ## 2026-12-17 · CLV-01 解码重排 · 进行中
 
 - 起点 prototype/continuous-state-v1 3160c62。沿用 Tux Racer 两种转码，按相对 DTS 定时喂包，以 PTS 关联输入包与输出画面。记录对应包提交至出帧的墙钟间隔、解码调用耗时、调度迟到、期间实际推进的 DTS、输出时已输入的最远 PTS 与本帧之差，P50/P95/最大值采用最近秩。末尾排空单列，核验 600 帧完整有序。只改 rci/clv/state.py，云端临时运行。模拟输入时钟，不等于真实采集或网络到达。尚未运行。
+
+## 2026-12-17 · CLV-01 定时回放完成
+
+- prototype/continuous-state-v1 [b8df88a](https://github.com/San-Lins/RCI/commit/b8df88a32db6dcfeaebd3d8671e2f153b61f88fa) 仅改 rci/clv/state.py。[云端实测](https://github.com/San-Lins/RCI/actions/runs/50251675281/job/154988298791)，GitHub ubuntu-latest、Python 3.14.4、PyAV 16.1.0，复现命令 `python3 -m rci.clv.state paced`。沿用前节 Tux Racer 两组 MP4，摘要与前次完全一致。单线程开启矢量导出，每组一次，无 B 在先。未做 RGB 转换、特征归约或模型调用。
+- 按相对首包 DTS 定时提交。每个输出 PTS 唯一对应输入包。每格为最近秩 P50 / P95 / 最大，单位 ms。调度迟到、单次解码各 600 包，其余按非排空输出统计，分别 600、598 帧。
+
+| 指标 | 无 B | 含 395 个 B 帧 |
+|---|---|---|
+| 调度迟到 | 0.1234 / 0.1871 / 0.3069 | 0.0789 / 0.0917 / 0.1055 |
+| 单次 packet.decode | 0.4668 / 0.9592 / 2.8436 | 0.4086 / 0.9969 / 2.7404 |
+| 对应包送入至输出墙钟 | 0.4668 / 0.9592 / 2.8436 | 17.3498 / 67.6850 / 67.9211 |
+| 送入至输出期间 DTS 推进 | 0 / 0 / 0 | 17 / 67 / 67 |
+| 已送入最大 PTS 减本帧 PTS | 0 / 0 / 0 | 50 / 67 / 67 |
+
+- 均按原始时间线输出全部 600 帧，未见丢帧或乱序。含 B 组最后两帧由文件结束排空，包至输出 0.4280、17.4166 ms。排空在末包后立即执行，不能外推到持续直播。最大 PTS 差只描述已提交范围，不能断言每帧实际引用该最远帧。
+- 主要差异为等待后续包。相对 DTS 令两组首包均从零开始，未计采集、编码、传输或播报，不可把差值当作端到端节省。建议可控采集优先无 B，保留 PTS 与实际可用时间分离。下一步在同输入注入短暂停包与补发，核对观测过期、积压与恢复，v1 不变。
+- [3519b40](https://github.com/San-Lins/RCI/commit/3519b40709160913fc9c227e48daf6af8fcb3fc8) 已移除 CLV 临时安装和自动下载，回读一致。[该次回归](https://github.com/San-Lins/RCI/actions/runs/50251828108) CLV 自检通过后遇 JEPA dual.py 第 87 行语法错误。核实后续 f71c22d 的 state.py 与收尾提交完全相同，[回归通过](https://github.com/San-Lins/RCI/actions/runs/50251876860/job/154988961482)，runtime 23 项、联调 2 项。回归未重复定时回放。
