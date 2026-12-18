@@ -187,7 +187,7 @@ def benchmark(data, session, count=837, with_b=False, reference=None):
             samples = list(video_samples(BytesIO(data), stats, export_mvs=mode != "off",
                                          batch=mode == "batch", trace=trace))
             if bool(stats["b_frames"]) != with_b or len(trace) != count:
-                raise ValueError("unexpected B frame profile")
+                raise ValueError(f"expected B={with_b}, got {stats}, frames={len(trace)}")
             if mode != "off":
                 actual = [future for _, future in trace]
                 if flags is None:
@@ -501,6 +501,8 @@ def racer(directory):
     if len(raw) >= 16 << 20 or not raw.startswith(bytes.fromhex("1a45dfa3")):
         raise ValueError("unexpected WebM")
     digest = hashlib.sha256(raw).hexdigest()
+    if digest != "2bd3de57b4bcfd359e42c69cb84ada87b9532d9bf2db0ce39430ae30ae174aa2":
+        raise ValueError("unexpected Tux Racer digest")
     print("CLV-source", digest, flush=True)
     for bf in (0, 2):
         output = BytesIO()
@@ -511,6 +513,7 @@ def racer(directory):
             stream.width, stream.height, stream.pix_fmt = 640, 360, "yuv420p"
             codec = stream.codec_context
             codec.thread_count = 1
+            codec.max_b_frames = bf
             codec.time_base = Fraction(1, 1000)
             stream.options = {"crf": "20", "preset": "veryfast",
                               "x264-params": f"bframes={bf}:b-adapt=0:ref=1:keyint=120:scenecut=0:asm=0"}
@@ -523,10 +526,12 @@ def racer(directory):
                 scaled.time_base = Fraction(1, 1000)
                 scaled.pts = int(stamps[-1] * 1000)
                 for packet in stream.encode(scaled):
+                    packet.duration = 17
                     dst.mux(packet)
                 if len(stamps) == 600:
                     break
             for packet in stream.encode():
+                packet.duration = 17
                 dst.mux(packet)
         data = output.getvalue()
         print("CLV-rate", rate, stamps[-1], flush=True)
