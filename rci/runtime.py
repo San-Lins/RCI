@@ -209,6 +209,62 @@ class _ReceiptSimulation(_SpeechSimulation):
         return super().take_correction(now_ms)
 
 
+class _ProgressSimulation(_ReceiptSimulation):
+    """Fallback using a per-utterance count of completed, not submitted, blocks.
+
+    Assumes FIFO playback, tail-only cancellation and a bounded device drain.
+    Progress never shortens the reserved device interval.
+    """
+
+    def __init__(self, runtime, block_ms):
+        super().__init__(runtime, block_ms)
+        self.utterance = None
+        self.delivered = 0
+        self.marker = None
+        self.snapshot = (-1, 0)
+
+    def advance(self, now_ms, event=None):
+        actions = super().advance(now_ms, event)
+        if "speak" in actions:
+            self.utterance = event["id"]
+            self.delivered = 0
+            self.marker = None
+            self.snapshot = (-1, 0)
+        return actions
+
+    def _handoff(self, now_ms):
+        block = super()._handoff(now_ms)
+        if block is not None:
+            self.delivered += 1
+            if block == "claim_end" and self.marker is None:
+                self.marker = self.delivered
+        return block
+
+    def progress(self, utterance, completed, sampled_ms, now_ms):
+        if not self.waiting or utterance != self.utterance or self.marker is None:
+            return False
+        _, stopped, claim_end = self.waiting
+        _, expires, drain = self.candidate
+        previous_ms, previous_count = self.snapshot
+        if (not stopped <= sampled_ms <= now_ms < expires
+                or sampled_ms <= previous_ms or type(completed) is not int
+                or not previous_count <= completed <= self.delivered
+                or (completed >= self.marker and sampled_ms < claim_end)
+                or (completed == self.delivered and sampled_ms < drain)):
+            return False
+        self.snapshot = (sampled_ms, completed)
+        if completed < self.marker and sampled_ms >= drain:
+            # The reserved interval has elapsed and the device confirms a short prefix.
+            self.candidate = self.waiting = None
+        return True
+
+    def take_correction(self, now_ms):
+        if (self.waiting and self.marker is not None and self.snapshot[1] >= self.marker
+                and now_ms >= max(self.candidate[2], self.snapshot[0])):
+            self.waiting = None
+        return super().take_correction(now_ms)
+
+
 if __name__ == "__main__":
     import unittest
 
@@ -556,8 +612,8 @@ if __name__ == "__main__":
                           f"tail_p95={sorted(tails)[303]} tail_max={max(tails)} "
                           f"corrections={sum(heard)}")
 
-        def _stopped_player(self, callbacks, recovery):
-            p = _ReceiptSimulation(Runtime(), 10)
+        def _stopped_player(self, callbacks, recovery, player=_ReceiptSimulation):
+            p = player(Runtime(), 10)
             p.advance(12, dict(self.low, expires_ms=200))
             for i in range(16):
                 self.assertTrue(p.submit("low", "claim_end" if i == 6 else i, 15))
@@ -620,5 +676,67 @@ if __name__ == "__main__":
             p = self._stopped_player(self._schedules()["steady"], 81)
             self.assertTrue(p.acknowledge("ok", 90, 181))
             self.assertIsNone(p.take_correction(181))
+
+        def test_progress_after_lost_receipts(self):
+            for period in (0, 10, 30, 60, 120):
+                waits = []
+                required = missed = false = unknown = 0
+                for callbacks in self._schedules().values():
+                    for t in range(60, 140):
+                        p = self._stopped_player(callbacks, t, _ProgressSimulation)
+                        # Independent device: playback starts at 20, no underruns.
+                        # Stop wins ties. A started block still runs to completion.
+                        finishes = [start + 10 for start in range(20, t, 10)]
+                        heard = len(finishes) >= 7
+                        required += heard
+                        emitted = False
+                        for now in range(t, t + 100):
+                            sample = now - 5
+                            if period and sample >= t and sample % period == 0:
+                                count = sum(end <= sample for end in finishes)
+                                p.progress("low", count, sample, now)
+                            result = p.take_correction(now)
+                            if result is not None:
+                                self.assertEqual(result, "ok")
+                                self.assertFalse(emitted)
+                                self.assertGreaterEqual(now, finishes[-1])
+                                waits.append(now - t)
+                                emitted = True
+                        unknown += int(p.waiting is not None)
+                        missed += int(heard and not emitted)
+                        false += int(emitted and not heard)
+                        self.assertIsNone(p.take_correction(t + 100))
+                self.assertEqual(required, 236)
+                self.assertEqual(false, 0)
+                if not period:
+                    self.assertEqual((missed, unknown), (236, 320))
+                elif period <= 30:
+                    self.assertEqual((missed, unknown), (0, 0))
+                waits.sort()
+                p95 = waits[(95 * len(waits) - 1) // 100] if waits else None
+                print(f"progress_ms={period} n=320 recovered={len(waits)} "
+                      f"missed={missed} false={false} unknown={unknown} p95_ms={p95}")
+
+        def test_progress_order_and_late_receipt(self):
+            p = self._stopped_player(self._schedules()["steady"], 81, _ProgressSimulation)
+            self.assertFalse(p.progress("other", 7, 90, 95))
+            self.assertFalse(p.progress("low", 7, 89, 95))
+            self.assertFalse(p.progress("low", 7, 100, 95))
+            self.assertTrue(p.progress("low", 7, 90, 95))
+            self.assertFalse(p.progress("low", 7, 90, 96))
+            self.assertFalse(p.progress("low", 6, 91, 97))
+            self.assertFalse(p.progress("low", 11, 92, 98))
+            self.assertIsNone(p.take_correction(99))
+            self.assertTrue(p.acknowledge("ok", 90, 100))
+            self.assertEqual(p.take_correction(100), "ok")
+            self.assertIsNone(p.take_correction(120))
+
+        def test_progress_cancelled_by_new_evidence(self):
+            for kind in ("stamina.low", "stream.gap"):
+                p = self._stopped_player(self._schedules()["steady"], 81, _ProgressSimulation)
+                self.assertTrue(p.progress("low", 7, 90, 95))
+                p.advance(96, self.event("next", kind, 96))
+                self.assertFalse(p.progress("low", 7, 100, 105))
+                self.assertIsNone(p.take_correction(120))
 
     unittest.main(verbosity=2)
