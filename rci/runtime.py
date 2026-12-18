@@ -87,11 +87,14 @@ class _PlaybackSimulation:
 
 
 class _SpeechSimulation(_PlaybackSimulation):
-    """Device blocks are irreversible once handed off. A marked block ends a claim."""
+    """Model a device that optionally discards blocks before their first sample."""
 
-    def __init__(self, runtime, block_ms):
+    def __init__(self, runtime, block_ms, *, flush=False):
         super().__init__(runtime)
         self.block_ms = block_ms
+        self.flush = flush
+        self.last_callback = None
+        self.intervals = []
         self.busy_until = 0
         self.claim_end = None
         self.candidate = None
@@ -100,6 +103,11 @@ class _SpeechSimulation(_PlaybackSimulation):
         previous = self.runtime.order
         active = self.runtime.active
         actions = super().advance(now_ms, event)
+        if self.flush and "stop" in actions and self.busy_until > now_ms:
+            # At a block boundary the stop precedes the next sample.
+            self.busy_until = now_ms + (self.busy_until - now_ms) % self.block_ms
+            if self.claim_end is not None and self.claim_end > self.busy_until:
+                self.claim_end = None
         # Only accepted observations move order. A tick alone proves no recovery.
         if self.runtime.order != previous:
             kind = event["type"]
@@ -127,6 +135,18 @@ class _SpeechSimulation(_PlaybackSimulation):
         if now_ms < self.busy_until:
             raise ValueError("previous block still playing")
         return self._handoff(now_ms)
+
+    def adaptive_refill(self, now_ms):
+        """Use only completed callback intervals, never future timestamps."""
+        if self.last_callback is not None:
+            self.intervals.append(now_ms - self.last_callback)
+            self.intervals = self.intervals[-3:]
+        self.last_callback = now_ms
+        worst = max(self.intervals, default=self.block_ms)
+        blocks = (worst + self.block_ms - 1) // self.block_ms
+        depth = min(4, max(2, blocks + 1))
+        self.refill(now_ms, depth)
+        return depth
 
     def refill(self, now_ms, depth):
         """Fill whole free slots. Depth includes the block currently playing."""
@@ -427,5 +447,65 @@ if __name__ == "__main__":
                 p.advance(100, self.event("ok", "stamina.recovered", 100))
                 self.assertEqual(p.stops, [(100, 0)])
                 self.assertIsNone(p.take_correction(100))
+
+        def test_adaptive_window_forgets_a_stall(self):
+            p = _SpeechSimulation(Runtime(), 10)
+            self.assertEqual([p.adaptive_refill(t) for t in (20, 31, 60, 70, 80, 90)],
+                             [2, 3, 4, 4, 4, 2])
+
+        def _device_trial(self, callbacks, depth, flush, recovery):
+            p = _SpeechSimulation(Runtime(), 10, flush=flush)
+            p.advance(12, dict(self.low, expires_ms=200))
+            for i in range(16):
+                self.assertTrue(p.submit("low", "claim_end" if i == 6 else i, 15))
+            played = 0
+            for ms in range(20, recovery):
+                if ms in callbacks:
+                    if depth == "auto":
+                        p.adaptive_refill(ms)
+                    else:
+                        p.refill(ms, depth)
+                played += int(ms < p.busy_until)
+            missing = recovery - 20 - played
+            event = self.event("ok", "stamina.recovered", recovery)
+            self.assertEqual(p.advance(recovery, event), ["stop"])
+            self.assertFalse(p.pending)
+            tail = max(0, p.busy_until - recovery)
+            self.assertLessEqual(tail, 9 if flush else 39)
+            # Independent playback count: the seventh block carries the claim.
+            heard = played + tail >= 70
+            if tail:
+                self.assertIsNone(p.take_correction(recovery + tail - 1))
+            result = p.take_correction(recovery + tail)
+            self.assertEqual(result, "ok" if heard else None)
+            self.assertIsNone(p.take_correction(recovery + tail + 1))
+            return missing, tail, heard
+
+        def test_adaptive_and_fixed_on_identical_callbacks(self):
+            schedules = {
+                "steady": range(20, 140, 10),
+                "mild": (20, 32, 40, 52, 60, 72, 80, 92, 100, 112, 120, 132),
+                "burst": (20, 30, 40, 50, 60, 92, 100, 110, 120, 130),
+                "repeat": (20, 30, 55, 65, 90, 100, 125, 135),
+            }
+            for depth in (2, 4, "auto"):
+                for flush in (False, True):
+                    rows = []
+                    for name, callbacks in schedules.items():
+                        with self.subTest(depth=depth, flush=flush, schedule=name):
+                            batch = [self._device_trial(callbacks, depth, flush, t)
+                                     for t in range(60, 140)]
+                            rows.extend(batch)
+                            if name == "steady":
+                                self.assertFalse(any(row[0] for row in batch))
+                            print(f"trace={name} depth={depth} flush={flush} "
+                                  f"gap_runs={sum(row[0] > 0 for row in batch)}")
+                    self.assertEqual(len(rows), 320)
+                    gaps, tails, heard = zip(*rows)
+                    print(f"policy={depth} flush={flush} n={len(rows)} "
+                          f"gap_runs={sum(g > 0 for g in gaps)} gap_max={max(gaps)} "
+                          f"tail_mean={sum(tails)/len(rows):.3f} "
+                          f"tail_p95={sorted(tails)[303]} tail_max={max(tails)} "
+                          f"corrections={sum(heard)}")
 
     unittest.main(verbosity=2)
