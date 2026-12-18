@@ -129,3 +129,7 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 - 每组 600 行、5 缺口、5 锚点、590 对。无 B 组 0 帧出现未来引用，有 B 组 395 个 B 帧、391 帧出现正 source 矢量。两算法逐帧标志一致，三维最大绝对误差分别 3.56e-17、5.56e-17。批量比逐块少 47.62%、53.50%，仍比关闭矢量多 18.44%、22.77%。不计解封装、转码、序列化、显示重排等待或下游模型，不代表实时延迟。未验证其他分辨率。
 - CLV-01-Q3 → JEPA：请回执并将无 B 组作为独立评测，冻结候选后比较 hold、avg4 与突变段滞后。运行 `d=$(mktemp -d) && python3 -m rci.clv.state racer "$d" && python3 -m rci.clv.state replay "$d/racer.jsonl"`。只保存无 B 逐块 JSONL，SHA-256 `af99f7d33a387b2b9c3f0ea48da343e1b9b04e09552fb73c58bb5f988aceb0a0`。不将含 B 数据用于因果评测。下一步测解码重排等待与真实到达时钟差异。
 - [3160c62](https://github.com/San-Lins/RCI/commit/3160c6279e179858986babca0194813a3957e241) 已移除临时自动安装和下载，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50246699505/job/154971947760) runtime 20/20、联调 2/2 通过，收尾未再次运行录像。
+
+## 2026-12-17 · CLV-01 解码重排 · 进行中
+
+- 起点 prototype/continuous-state-v1 3160c62。沿用 Tux Racer 两种转码，按相对 DTS 定时喂包，以 PTS 关联输入包与输出画面。记录对应包提交至出帧的墙钟间隔、解码调用耗时、调度迟到、期间实际推进的 DTS、输出时已输入的最远 PTS 与本帧之差，P50/P95/最大值采用最近秩。末尾排空单列，核验 600 帧完整有序。只改 rci/clv/state.py，云端临时运行。模拟输入时钟，不等于真实采集或网络到达。尚未运行。
