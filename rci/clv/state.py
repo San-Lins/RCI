@@ -327,6 +327,8 @@ def gameplay(directory):
     if len(raw) >= 16 << 20 or not raw.startswith(bytes.fromhex("1a45dfa3")):
         raise ValueError("unexpected WebM")
     original = hashlib.sha256(raw).hexdigest()
+    if original != "dab1b8f52bf86753b6c4cabf34bb9d626ffd350f2a6c457f8a20f0c4a192111f":
+        raise ValueError("P1H WebM SHA-256 mismatch")
     print("CLV-source", original, flush=True)
     out = BytesIO()
     with av.open(BytesIO(raw), format="webm") as source, av.open(out, "w", format="mp4") as target:
@@ -383,27 +385,6 @@ def gameplay(directory):
     print("CLV-game", json.dumps(result), flush=True)
 
 
-def hosted_gameplay():
-    """Temporary hosted run of the P1H experiment."""
-    import os
-    import subprocess
-    import sys
-    import tempfile
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as folder:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", folder],
-                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
-        report = subprocess.check_output([sys.executable, "-m", "rci.clv.jepa.evaluate",
-                                          "--compare", os.path.join(folder, "features.jsonl")])
-        print("CLV-compare", report.decode())
-
-
 def check_offline():
     import json
     from fractions import Fraction
@@ -445,7 +426,6 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
-    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
