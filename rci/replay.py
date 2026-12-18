@@ -15,6 +15,18 @@ def observation(i, kind, value):
 
 
 class Replay(unittest.TestCase):
+    def test_late_observation_and_expiry(self):
+        runtime = Runtime()
+        low = observation(1, "stamina.low", 0.2)
+        self.assertEqual(runtime.ingest(low, 105), ["speak"])
+        self.assertEqual(runtime.ingest(low, 110), [])
+        self.assertEqual(runtime.ingest(observation(3, "stamina.recovered", 0.9), 305), ["stop"])
+        self.assertFalse(runtime.accept_result(low["id"], 306))
+        late = observation(2, "stamina.low", 0.1)
+        late["received_ms"] = 310
+        self.assertEqual(runtime.ingest(late, 310), [])
+        self.assertEqual(runtime.ingest(observation(4, "stamina.low", 0.2), 901), [])
+
     def test_observations_control_speech(self):
         for enabled in (False, True):
             with self.subTest(prediction=enabled):
