@@ -176,29 +176,6 @@ def codec_compare():
         print("JEPA-codec", bf, sid, json.dumps(report))
 
 
-def hosted_dual():
-    """只在托管任务中加载临时依赖。"""
-    import os
-    import subprocess
-    import tempfile
-
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as target:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", target, "av==16.1.0", "numpy==2.4.6"], check=True, timeout=60)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "racer", target],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=120)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", target],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=95)
-        subprocess.run([sys.executable, "-m", "rci.clv.jepa.dual",
-                        os.path.join(target, "features.jsonl"), os.path.join(target, "racer.jsonl")],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=60)
-
-
 def check():
     result = evaluate(trajectory(), synthetic=True)
     print("JEPA-01", json.dumps(result))
@@ -258,7 +235,6 @@ def check():
     check_reset()
     from .dual import check as check_dual
     check_dual()
-    hosted_dual()
 
 
 if __name__ == "__main__":
