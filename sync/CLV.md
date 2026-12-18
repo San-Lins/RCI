@@ -150,3 +150,8 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 - 均按原始时间线输出全部 600 帧，未见丢帧或乱序。含 B 组最后两帧由文件结束排空，包至输出 0.4280、17.4166 ms。排空在末包后立即执行，不能外推到持续直播。最大 PTS 差只描述已提交范围，不能断言每帧实际引用该最远帧。
 - 主要差异为等待后续包。相对 DTS 令两组首包均从零开始，未计采集、编码、传输或播报，不可把差值当作端到端节省。建议可控采集优先无 B，保留 PTS 与实际可用时间分离。下一步在同输入注入短暂停包与补发，核对观测过期、积压与恢复，v1 不变。
 - [3519b40](https://github.com/San-Lins/RCI/commit/3519b40709160913fc9c227e48daf6af8fcb3fc8) 已移除 CLV 临时安装和自动下载，回读一致。[该次回归](https://github.com/San-Lins/RCI/actions/runs/50251828108) CLV 自检通过后遇 JEPA dual.py 第 87 行语法错误。核实后续 f71c22d 的 state.py 与收尾提交完全相同，[回归通过](https://github.com/San-Lins/RCI/actions/runs/50251876860/job/154988961482)，runtime 23 项、联调 2 项。回归未重复定时回放。
+
+## 2026-12-18 · CLV-01 停顿与补发 · 进行中
+
+- JEPA-01-Q3 已接收，保留 racer 入口，补核 MP4 时间基。基于 prototype/continuous-state-v1 f71c22d，只改 rci/clv/state.py。用无 B Tux Racer 前 600 帧，实际解码后模拟同一会话时钟。每次独立试验在 2500 ms 开始停送 0、50、100、250、500 ms，到期集中补发。有效期固定 100 ms，等于期限即过期。
+- 对比原 VisualState、按时失效的 FIFO、按时失效且同批只留最新观测。统计峰值批量、拒绝过期数、额外省略的新鲜观测、旧状态仍可读时长和恢复首条年龄。仅处理独立三维特征，不改 v1、不丢压缩包、不验证语音。准备在托管环境临时运行。
