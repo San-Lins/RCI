@@ -23,3 +23,7 @@
 - [GitHub Actions 日志](https://github.com/San-Lins/RCI/actions/runs/50241112878/job/154953675378) · Ubuntu 26.04，Python 3.14.4。运行 `python3 -m rci.runtime` 通过 5/5，`python3 -m rci.replay -v` 通过 2/2。另执行 `python3 -m rci.clv.state` 和 `python3 -m rci.clv.jepa.predictor` 成功。未见失败样例。
 - 5 组合成时序均从 12 ms 提示、100 ms 到期开始。无新观测时 99 ms 未停止，100 ms 首次 tick 返回一次 stop，重复 tick 无动作。恢复与到期同刻只停一次。覆盖重复与乱序事件、断流等待锚点、依据刷新及新提示期间旧推理迟到，旧依据均被拒绝。
 - 无阻塞。仍需调用方驱动 tick，未验证真实音频、实时调度或游戏效果。建议下一步注入时钟调度延迟和模拟播放队列积压，测量从失效到清空缓冲的延迟。可供 INT-01 引用。
+
+## 2026-12-17 · RCI-01 补充实验 · 进行中
+
+- prototype/continuous-state-v1 基于 206bc25，运行时沿用 5591a89。按上轮下一步，在 rci/runtime.py 内验证模拟播放积压、延迟 tick 和迟到音频，保持 v1 接口。尚未运行，不涉及实际设备或跨模块改动。
