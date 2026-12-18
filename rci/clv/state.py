@@ -1,4 +1,13 @@
-"""Single-session visual observations with optional out-of-band prediction."""
+"""Single-session visual observations with optional out-of-band prediction.
+
+python -m rci.clv.state                     # dependency-free event checks
+python -m rci.clv.state check-codec         # PyAV 16.1.0 with libx264
+python -m rci.clv.state export input.mp4 > rows.jsonl 2> stats.json
+python -m rci.clv.state replay rows.jsonl
+
+Consume outputs only on success. Positive MV source indicates a future
+reference. Keep such recordings separate from causal prediction tests.
+"""
 from copy import deepcopy
 
 
@@ -292,25 +301,6 @@ def check_files(data, expected, report, session):
                                                   timeout=15)) == report
 
 
-def hosted_codec_check():
-    """Only the project's hosted synthetic job provisions a temporary PyAV wheel."""
-    import os
-    import subprocess
-    import sys
-    import tempfile
-
-    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
-            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
-            os.getenv("GITHUB_JOB") != "replay"):
-        return
-    with tempfile.TemporaryDirectory() as target:
-        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
-                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", target, "av==16.1.0"], check=True, timeout=60)
-        subprocess.run([sys.executable, "-m", "rci.clv.state", "check-codec"],
-                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
-
-
 def check_offline():
     import json
     from fractions import Fraction
@@ -349,7 +339,6 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
-    hosted_codec_check()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
