@@ -114,7 +114,23 @@ def fit(pairs):
             "pca2": ridge(vt[:2].T)}, singular.tolist()
 
 
-def run():
+def evaluation_sets(seen, gameplay_path):
+    for seed, (name, velocities) in TEST.items():
+        yield name, *recording(seed, velocities, seen)
+    if gameplay_path is not None:
+        data = gameplay_path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        print("latent-jsonl", digest)
+        lines = data.splitlines()
+        counts = replay(lines)
+        rows = list(map(json.loads, lines))
+        sessions = {row["session"] for row in rows}
+        if len(sessions) != 1 or sessions & seen or not counts["pairs"]:
+            raise ValueError("expected one independent recording")
+        yield "game", rows, counts["pairs"]
+
+
+def run(gameplay_path=None):
     seen, pairs = set(), []
     for seed, velocities in TRAIN.items():
         rows, n = recording(seed, velocities, seen)
@@ -124,8 +140,7 @@ def run():
     start = perf_counter_ns()
     models, singular = fit(pairs)
     print("latent-fit", len(pairs), perf_counter_ns() - start, singular)
-    for seed, (name, velocities) in TEST.items():
-        rows, n = recording(seed, velocities, seen)
+    for name, rows, n in evaluation_sets(seen, gameplay_path):
         result = {}
         for key, predict in models.items():
             s = evaluate(iter(rows), lambda: Frozen(predict))["scores"]["motion"]
@@ -139,4 +154,8 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    import argparse
+    from pathlib import Path
+    parser = argparse.ArgumentParser()
+    parser.add_argument("jsonl", type=Path, nargs="?")
+    run(parser.parse_args().jsonl)
