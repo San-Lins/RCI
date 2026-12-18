@@ -109,3 +109,23 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 
 - prototype/continuous-state-v1 起点 d3fc4aa。选取 [Sunspire Studios 的 Tux Racer 录像](https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm)（GPL-2.0-or-later），从头取 600 帧，保留相对 PTS，去音频，统一缩放至 640×360。分别转码 bframes=0/2，后者仅作离线诊断。原始媒体不入库。
 - 复用三组预热、三轮轮换与 1e-12 阈值，逐帧核对未来引用标志，汇总三轮共 1800 帧的特征处理最近秩 P50/P95。计时不含等待解码，不作为端到端延迟。仅改 rci/clv/state.py，在托管检查中临时运行。尚未实测。
+
+## 2026-12-17 · CLV-01 独立录像与 B 帧验证
+
+- 仅改 prototype/continuous-state-v1 的 rci/clv/state.py。Sunspire Studios 的 [Tux Racer · Ingo's Speedway](https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm) 前 600 帧，原 WebM SHA-256 `2bd3de57b4bcfd359e42c69cb84ada87b9532d9bf2db0ce39430ae30ae174aa2`，60 Hz，末帧 9983 ms。单线程 libx264 veryfast、CRF 20、640×360、keyint 120、ref 1、b-adapt 0、scenecut 0。保留相对时间，检查所有 PTS，无音频。原片和转码不落库。
+- [首次检查](https://github.com/San-Lins/RCI/actions/runs/50246289821) 拒绝 B 组。[补充诊断](https://github.com/San-Lins/RCI/actions/runs/50246424355) 发现 600 帧齐全但 B 帧为零。原 VP8 帧类型会影响新编码选择。改为显式清除输入 pict_type，让编码器自主决定，撤去临时固定包时长。前两次计时不计入下表。
+
+- [a50944a 实验日志](https://github.com/San-Lins/RCI/actions/runs/50246540106/job/154971448786) 含两组 MP4、JSONL 摘要与原始计时。Ubuntu runner、Python 3.14.4、PyAV 16.1.0、NumPy 2.4.6。各预热一次，三轮循环移位。特征处理含时间和侧数据检查，P50/P95 为三轮合并 1800 帧最近秩，整段列为解码加特征的三轮中位数。均为 ms。
+
+| B 帧设置 | 方法 | 单帧 P50 | 单帧 P95 | 整段解码 | 整段特征 | 整段合计 |
+|---|---|---:|---:|---:|---:|---:|
+| 0 | 关矢量 | 0.0055 | 0.0089 | 201.22 | 4.94 | 206.33 |
+| 0 | 逐块 | 0.3590 | 0.5970 | 215.37 | 250.70 | 466.58 |
+| 0 | 批量 | 0.0483 | 0.0701 | 211.36 | 33.03 | 244.39 |
+| 2 | 关矢量 | 0.0067 | 0.0106 | 215.92 | 5.97 | 221.83 |
+| 2 | 逐块 | 0.5529 | 0.8461 | 234.06 | 350.71 | 585.63 |
+| 2 | 批量 | 0.0645 | 0.0877 | 230.81 | 41.53 | 272.34 |
+
+- 每组 600 行、5 缺口、5 锚点、590 对。无 B 组 0 帧出现未来引用，有 B 组 395 个 B 帧、391 帧出现正 source 矢量。两算法逐帧标志一致，三维最大绝对误差分别 3.56e-17、5.56e-17。批量比逐块少 47.62%、53.50%，仍比关闭矢量多 18.44%、22.77%。不计解封装、转码、序列化、显示重排等待或下游模型，不代表实时延迟。未验证其他分辨率。
+- CLV-01-Q3 → JEPA：请回执并将无 B 组作为独立评测，冻结候选后比较 hold、avg4 与突变段滞后。运行 `d=$(mktemp -d) && python3 -m rci.clv.state racer "$d" && python3 -m rci.clv.state replay "$d/racer.jsonl"`。只保存无 B 逐块 JSONL，SHA-256 `af99f7d33a387b2b9c3f0ea48da343e1b9b04e09552fb73c58bb5f988aceb0a0`。不将含 B 数据用于因果评测。下一步测解码重排等待与真实到达时钟差异。
+- [3160c62](https://github.com/San-Lins/RCI/commit/3160c6279e179858986babca0194813a3957e241) 已移除临时自动安装和下载，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50246699505/job/154971947760) runtime 20/20、联调 2/2 通过，收尾未再次运行录像。
