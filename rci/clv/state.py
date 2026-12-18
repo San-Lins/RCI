@@ -7,6 +7,8 @@ python -m rci.clv.state replay rows.jsonl
 
 python -m rci.clv.state gameplay EMPTY_DIRECTORY  # download public P1H excerpt
 
+python -m rci.clv.state benchmark EMPTY_DIRECTORY  # requires NumPy and PyAV
+Use export --batch for opt-in NumPy reduction (floating point rounding can differ).
 Consume outputs only on success. Positive MV source indicates a future
 reference. Keep such recordings separate from causal prediction tests.
 """
@@ -147,11 +149,82 @@ def replay(lines):
     return dict(rows=rows, pairs=pairs, gaps=gaps, anchors=anchors)
 
 
-def video_samples(source, stats, export_mvs=True):
+def batch_features(vectors, width, height, stats):
+    """Use PyAV structured arrays. Convert before multiplying uint16 scales."""
+    import numpy as np
+
+    if not len(vectors):
+        return None
+    blocks = vectors.to_ndarray()
+    scale = blocks["motion_scale"].astype(np.float64)
+    if scale.min() <= 0:
+        return None
+    stats["future_ref_frames"] += bool((blocks["source"] > 0).any())
+    x = blocks["motion_x"] / (scale * width)
+    y = blocks["motion_y"] / (scale * height)
+    return [float(x.mean()), float(y.mean()), float(np.hypot(x, y).mean())]
+
+
+def benchmark(data, session):
+    import hashlib
+    from io import BytesIO
+    import json
+    from statistics import median
+    import numpy as np
+
+    modes = ["off", "scalar", "batch"]
+    times = {key: [] for key in modes}
+    hashes = {}
+    reference = None
+    error = 0.0
+    for rotation in (-1, 0, 1, 2):
+        order = modes if rotation < 0 else modes[rotation:] + modes[:rotation]
+        for mode in order:
+            stats = {}
+            samples = list(video_samples(BytesIO(data), stats, export_mvs=mode != "off",
+                                         batch=mode == "batch"))
+            if stats["future_ref_frames"] or stats["b_frames"]:
+                raise ValueError("expected no future references")
+            stamps = [t for t, _ in samples]
+            if reference is None:
+                reference = stamps
+            if stamps != reference or len(samples) != 837:
+                raise ValueError("clock mismatch")
+            if mode != "off":
+                rows = list(events(samples, session, 250, stats))
+                lines = [json.dumps(row, allow_nan=False, separators=(",", ":")) for row in rows]
+                report = replay(lines)
+                digest = hashlib.sha256(("\n".join(lines) + "\n").encode()).hexdigest()
+                if hashes.setdefault(mode, digest) != digest:
+                    raise ValueError("unstable output")
+                if mode == "scalar" and rotation < 0:
+                    baseline, expected = rows, report
+                if report != expected or len(rows) != len(baseline) or not report["pairs"]:
+                    raise ValueError("different segmentation")
+                for row, original in zip(rows, baseline):
+                    a, b = row["features"], original["features"]
+                    if dict(row, features=b) != original or (a is None) != (b is None):
+                        raise ValueError("event mismatch")
+                    if a is not None:
+                        error = max(error, *(abs(x-y) for x, y in zip(a, b)))
+                if error > 1e-12:
+                    raise ValueError(f"feature error {error}")
+            elif any(v is not None for _, v in samples):
+                raise ValueError("unexpected control vectors")
+            if rotation >= 0:
+                d, f = stats["decode_ns"], stats["feature_ns"]
+                times[mode].append([d, f, d + f])
+    medians = {k: list(map(median, zip(*runs))) for k, runs in times.items()}
+    print("CLV-batch", json.dumps(dict(mp4=session, numpy=np.__version__, pyav=stats["pyav"],
+          runs_ns=times, median_ns=medians, jsonl=hashes, max_abs=error, replay=expected)))
+
+
+def video_samples(source, stats, export_mvs=True, batch=False):
     """Full decode including decoder flush. No RGB conversion or model calls."""
     from time import perf_counter_ns
     import av
 
+    extract = batch_features if batch else motion_features
     with av.open(source) as container:
         stream = container.streams.video[0]
         codec = stream.codec_context
@@ -178,7 +251,7 @@ def video_samples(source, stats, export_mvs=True):
                 stats["b_frames"] += frame.pict_type == av.video.frame.PictureType.B
                 stamp = None if frame.pts is None else frame.pts * frame.time_base
                 vectors = frame.side_data.get("MOTION_VECTORS")
-                values = motion_features(() if vectors is None or frame.is_corrupt else vectors,
+                values = extract(() if vectors is None or frame.is_corrupt else vectors,
                                          frame.width, frame.height, stats)
                 stats["feature_ns"] += perf_counter_ns() - start
                 yield stamp, values
@@ -193,6 +266,7 @@ def cli():
     parser = argparse.ArgumentParser(description="CLV-01 candidate JSONL")
     parser.add_argument("mode", choices=("export", "replay"))
     parser.add_argument("path")
+    parser.add_argument("--batch", action="store_true", help="NumPy motion reduction for export")
     parser.add_argument("--max-gap-ms", type=int, default=250)
     args = parser.parse_args()
     if args.mode == "replay":
@@ -205,9 +279,9 @@ def cli():
             digest.update(chunk)
         source.seek(0)
         session = digest.hexdigest()
-        stats = dict(sha256=session, dimension=3, max_gap_ms=args.max_gap_ms,
+        stats = dict(batch=args.batch, sha256=session, dimension=3, max_gap_ms=args.max_gap_ms,
                      schema="clv-motion-draft-1", units=["dx/w", "dy/h", "norm"])
-        for row in events(video_samples(source, stats), session, args.max_gap_ms, stats):
+        for row in events(video_samples(source, stats, batch=args.batch), session, args.max_gap_ms, stats):
             print(json.dumps(row, allow_nan=False, separators=(",", ":")))
     print(json.dumps(stats), file=sys.stderr)
     if not stats["anchors"]:
@@ -303,7 +377,7 @@ def check_files(data, expected, report, session):
                                                   timeout=15)) == report
 
 
-def gameplay(directory):
+def gameplay(directory, compare=False):
     """Re-encode the P1H public excerpt; keep video in temporary storage.
 
     Xbox México, Xbox Masterclass https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68s
@@ -356,6 +430,9 @@ def gameplay(directory):
             target.mux(packet)
     data = out.getvalue()
     session = hashlib.sha256(data).hexdigest()
+    if compare:
+        benchmark(data, session)
+        return
     result = dict(source_sha256=original, sha256=session, runs=[])
     previous = None
     for enabled in (False, True, True, False):
@@ -383,6 +460,24 @@ def gameplay(directory):
     with (directory / "features.jsonl").open("xb") as file:
         file.write(previous)
     print("CLV-game", json.dumps(result), flush=True)
+
+
+def hosted_gameplay():
+    """Temporary hosted run of the P1H experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0", "numpy==2.4.6"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "benchmark", folder],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
 
 
 def check_offline():
@@ -416,8 +511,8 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) == 3 and sys.argv[1] == "gameplay":
-        gameplay(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] in ("gameplay", "benchmark"):
+        gameplay(sys.argv[2], compare=sys.argv[1] == "benchmark")
         sys.exit(0)
     if sys.argv[1:] == ["check-codec"]:
         check_codec()
@@ -426,6 +521,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
