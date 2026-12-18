@@ -36,13 +36,16 @@ class VisualState:
         return self.predictor.predict(tuple(snap["features"]))
 
 
-def motion_features(vectors, width, height):
+def motion_features(vectors, width, height, stats=None):
     """Block-weighted FFmpeg reference offsets, not object velocities."""
     from math import hypot
 
     sx = sy = length = 0.0
     count = 0
+    future = False
     for mv in vectors:
+        if stats is not None and mv.source > 0:
+            future = True
         if mv.motion_scale <= 0:
             return None
         x = mv.motion_x / (mv.motion_scale * width)
@@ -51,6 +54,8 @@ def motion_features(vectors, width, height):
         sy += y
         length += hypot(x, y)
         count += 1
+    if stats is not None:
+        stats['future_ref_frames'] += future
     return [sx / count, sy / count, length / count] if count else None
 
 
@@ -144,7 +149,7 @@ def video_samples(source, stats, export_mvs=True):
         if export_mvs:
             codec.options = {**codec.options, "flags2": "+export_mvs"}
         codec.thread_count = 1
-        stats.update(b_frames=0, pyav=av.__version__, codec=codec.name, stream=stream.index,
+        stats.update(future_ref_frames=0, b_frames=0, pyav=av.__version__, codec=codec.name, stream=stream.index,
                      time_base=str(stream.time_base), width=codec.width, height=codec.height,
                      demux_ns=0, decode_ns=0, feature_ns=0, rgb_ns=0, model_calls=0)
         packets = iter(container.demux(stream))
@@ -163,7 +168,7 @@ def video_samples(source, stats, export_mvs=True):
                 stamp = None if frame.pts is None else frame.pts * frame.time_base
                 vectors = frame.side_data.get("MOTION_VECTORS")
                 values = motion_features(() if vectors is None or frame.is_corrupt else vectors,
-                                         frame.width, frame.height)
+                                         frame.width, frame.height, stats)
                 stats["feature_ns"] += perf_counter_ns() - start
                 yield stamp, values
 
@@ -257,8 +262,34 @@ def check_codec():
             assert report["pairs"] == 75 - stats["missing_mv"] - stats["anchors"] > 0
             outputs.append(lines)
         assert outputs[0] == outputs[1]
-        print("CLV-H264", json.dumps(dict(stats, **{"replay": report,
-              "control_decode_ns": baseline["decode_ns"], "repeat_equal": True})))
+        assert bool(stats["future_ref_frames"]) == bool(bf)
+        check_files(data, outputs[0], report, session)
+        stats.update(sha256=session, replay=report, control_decode_ns=baseline["decode_ns"],
+                     repeat_equal=True, cli_equal=True)
+        print("CLV-H264", json.dumps(stats))
+
+
+def check_files(data, expected, report, session):
+    """Check the public CLI, including metadata separation and byte stability."""
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+    import tempfile
+
+    command = [sys.executable, "-m", "rci.clv.state"]
+    with tempfile.TemporaryDirectory() as folder:
+        video = Path(folder) / "test.mp4"
+        rows = Path(folder) / "features.jsonl"
+        video.write_bytes(data)
+        for _ in range(2):
+            result = subprocess.run(command + ["export", str(video)], capture_output=True,
+                                    check=True, timeout=15)
+            assert json.loads(result.stderr)["sha256"] == session
+            assert result.stdout == ("\n".join(expected) + "\n").encode()
+            rows.write_bytes(result.stdout)
+        assert json.loads(subprocess.check_output(command + ["replay", str(rows)],
+                                                  timeout=15)) == report
 
 
 def hosted_codec_check():
