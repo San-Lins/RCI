@@ -168,6 +168,7 @@ def codec_compare():
         report = compare(lambda: map(json.loads, lines))
         assert report["scores"]["motion"]["n"] == expected["pairs"] > 0
         assert bool(stats["b_frames"]) == bool(bf)
+        report["future_ref_frames"] = stats["future_ref_frames"]
         print("JEPA-codec", bf, sid, json.dumps(report))
 
 
@@ -184,9 +185,11 @@ def hosted_compare():
     with tempfile.TemporaryDirectory() as target:
         subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
                         "--only-binary=:all:", "--no-deps", "--no-cache-dir",
-                        "--target", target, "av==16.1.0"], check=True, timeout=60)
+                        "--target", target, "av==16.1.0", "numpy==2.3.5"], check=True, timeout=60)
         subprocess.run([sys.executable, "-m", "rci.clv.jepa.evaluate", "--codec"],
                        env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
+        subprocess.run([sys.executable, "-m", "rci.clv.jepa.latent"],
+                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=60)
 
 
 def check():
