@@ -21,6 +21,8 @@ def evaluate(rows, factory=Predictor, synthetic=False):
     session = pending = last_revision = last_time = None
     gaps = anchors = 0
     for row in rows:
+        if row.get("predicted") or row.get("source", "clv") != "clv":
+            raise ValueError("expected CLV observation")
         sid, rev, t = row["session"], row["revision"], row["observed_ms"]
         if not sid or row["received_ms"] != t or type(t) is not int or t < 0:
             raise ValueError("session or clock")
@@ -127,10 +129,24 @@ def check():
     print("CLV-01-Q1", json.dumps(pair))
     assert pair["scores"]["motion"]["n"] == 2
     assert pair["scores"]["motion"]["model_mse"] == pair["scores"]["motion"]["hold_mse"]
+    # 直接消费 CLV 导出器的 JSONL，覆盖合并缺口和异常时间线。
+    from fractions import Fraction
+    from rci.clv.state import events
+
+    x = [.1, 0., .1]
+    samples = [(Fraction(i, 25), v) for i, v in enumerate([x, x, None, None, x, x])]
+    broken = [(0, x), (1, x), (1, x), (None, x), (0, x), (Fraction(11, 10), x)]
+    for stream, expected in ((samples, 2), (broken, 0)):
+        lines = map(json.dumps, events(stream, "demo", 250, {}))
+        report = evaluate(map(json.loads, lines))
+        print("CLV export", json.dumps(report))
+        assert sum(s["n"] for s in report["scores"].values()) == expected
+
     rows = list(trajectory())
     other = event(0, .9, kind="stream.anchor", session="other")
     assert not evaluate([rows[0], other])["scores"]
-    for invalid in ([rows[0], rows[0]], [rows[0], rows[121], rows[123]],
+    for invalid in ([rows[0], dict(rows[1], predicted=True)],
+                    [rows[0], rows[0]], [rows[0], rows[121], rows[123]],
                     [rows[0], event(1, .1, session="other")],
                     [rows[0], dict(rows[1], observed_ms=0, received_ms=0)],
                     [rows[0], dict(rows[1], features=None)]):
