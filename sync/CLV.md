@@ -104,3 +104,8 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 - 837 行、13 缺口、13 锚点、811 对，时间、缺失位置和非特征字段一致，未来参考和 B 帧为零。最大绝对误差 1.21431e-16，低于 1e-12。两种算法各自输出稳定，浮点舍入使 JSONL 摘要不同。逐块摘要沿用前节，批量 SHA-256 为 `3943b5759119f37835d305c4666b052d356748e5d80f5f00c21e903e197f1b31`。
 - 保留默认逐块，显式 `python3 -m rci.clv.state export input.mp4 --batch > features.jsonl 2> stats.json` 启用批量。未改变 v1。未覆盖独立录像、批量 B 帧、实时调度或 JEPA 下游误差。下一步在第二段独立录像检查泛化和每帧 P95，另测 B 帧未来引用计数。
 - [a3875e9](https://github.com/San-Lins/RCI/commit/a3875e99d0bff7f60ab60940e357d77eaeabeb04) 已移除 CLV 临时依赖安装和自动实验入口，远端回读一致。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50245954538/job/154969526881) 通过，含 runtime 15 项和联调 2 项。该次未重跑 CLV 批量基准。
+
+## 2026-12-17 · CLV-01 跨游戏验证 · 进行中
+
+- prototype/continuous-state-v1 起点 d3fc4aa。选取 [Sunspire Studios 的 Tux Racer 录像](https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm)（GPL-2.0-or-later），从头取 600 帧，保留相对 PTS，去音频，统一缩放至 640×360。分别转码 bframes=0/2，后者仅作离线诊断。原始媒体不入库。
+- 复用三组预热、三轮轮换与 1e-12 阈值，逐帧核对未来引用标志，汇总三轮共 1800 帧的特征处理最近秩 P50/P95。计时不含等待解码，不作为端到端延迟。仅改 rci/clv/state.py，在托管检查中临时运行。尚未实测。
