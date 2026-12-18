@@ -8,6 +8,7 @@ python -m rci.clv.state replay rows.jsonl
 python -m rci.clv.state gameplay EMPTY_DIRECTORY  # download public P1H excerpt
 
 python -m rci.clv.state benchmark EMPTY_DIRECTORY  # requires NumPy and PyAV
+python -m rci.clv.state racer EMPTY_DIRECTORY  # public Tux Racer P50/P95 check
 Use export --batch for opt-in NumPy reduction (floating point rounding can differ).
 Consume outputs only on success. Positive MV source indicates a future
 reference. Keep such recordings separate from causal prediction tests.
@@ -165,7 +166,7 @@ def batch_features(vectors, width, height, stats):
     return [float(x.mean()), float(y.mean()), float(np.hypot(x, y).mean())]
 
 
-def benchmark(data, session):
+def benchmark(data, session, count=837, with_b=False, reference=None):
     import hashlib
     from io import BytesIO
     import json
@@ -175,20 +176,28 @@ def benchmark(data, session):
     modes = ["off", "scalar", "batch"]
     times = {key: [] for key in modes}
     hashes = {}
-    reference = None
+    latency = {key: [] for key in modes}
+    flags = None
     error = 0.0
     for rotation in (-1, 0, 1, 2):
         order = modes if rotation < 0 else modes[rotation:] + modes[:rotation]
         for mode in order:
             stats = {}
+            trace = []
             samples = list(video_samples(BytesIO(data), stats, export_mvs=mode != "off",
-                                         batch=mode == "batch"))
-            if stats["future_ref_frames"] or stats["b_frames"]:
-                raise ValueError("expected no future references")
+                                         batch=mode == "batch", trace=trace))
+            if bool(stats["b_frames"]) != with_b or len(trace) != count:
+                raise ValueError("unexpected B frame profile")
+            if mode != "off":
+                actual = [future for _, future in trace]
+                if flags is None:
+                    flags = actual
+                if actual != flags or bool(sum(actual)) != with_b:
+                    raise ValueError("future reference mismatch")
             stamps = [t for t, _ in samples]
             if reference is None:
                 reference = stamps
-            if stamps != reference or len(samples) != 837:
+            if stamps != reference or len(samples) != count:
                 raise ValueError("clock mismatch")
             if mode != "off":
                 rows = list(events(samples, session, 250, stats))
@@ -199,6 +208,7 @@ def benchmark(data, session):
                     raise ValueError("unstable output")
                 if mode == "scalar" and rotation < 0:
                     baseline, expected = rows, report
+                    payload = ("\n".join(lines) + "\n").encode()
                 if report != expected or len(rows) != len(baseline) or not report["pairs"]:
                     raise ValueError("different segmentation")
                 for row, original in zip(rows, baseline):
@@ -213,13 +223,19 @@ def benchmark(data, session):
                 raise ValueError("unexpected control vectors")
             if rotation >= 0:
                 d, f = stats["decode_ns"], stats["feature_ns"]
+                latency[mode].extend(ns for ns, _ in trace)
                 times[mode].append([d, f, d + f])
     medians = {k: list(map(median, zip(*runs))) for k, runs in times.items()}
+    for values in latency.values():
+        values.sort()
+    percentiles = {k: [v[(len(v)*p+99)//100-1] for p in (50, 95)] for k, v in latency.items()}
     print("CLV-batch", json.dumps(dict(mp4=session, numpy=np.__version__, pyav=stats["pyav"],
-          runs_ns=times, median_ns=medians, jsonl=hashes, max_abs=error, replay=expected)))
+          b_frames=stats["b_frames"], future=sum(flags), feature_p50_p95_ns=percentiles,
+          runs_ns=times, median_ns=medians, jsonl=hashes, max_abs=error, replay=expected)), flush=True)
+    return payload
 
 
-def video_samples(source, stats, export_mvs=True, batch=False):
+def video_samples(source, stats, export_mvs=True, batch=False, trace=None):
     """Full decode including decoder flush. No RGB conversion or model calls."""
     from time import perf_counter_ns
     import av
@@ -247,13 +263,17 @@ def video_samples(source, stats, export_mvs=True, batch=False):
             frames = packet.decode()
             stats["decode_ns"] += perf_counter_ns() - start
             for frame in frames:
+                before = stats["future_ref_frames"]
                 start = perf_counter_ns()
                 stats["b_frames"] += frame.pict_type == av.video.frame.PictureType.B
                 stamp = None if frame.pts is None else frame.pts * frame.time_base
                 vectors = frame.side_data.get("MOTION_VECTORS")
                 values = extract(() if vectors is None or frame.is_corrupt else vectors,
                                          frame.width, frame.height, stats)
-                stats["feature_ns"] += perf_counter_ns() - start
+                elapsed = perf_counter_ns() - start
+                stats["feature_ns"] += elapsed
+                if trace is not None:
+                    trace.append((elapsed, stats["future_ref_frames"] - before))
                 yield stamp, values
 
 
@@ -462,6 +482,79 @@ def gameplay(directory, compare=False):
     print("CLV-game", json.dumps(result), flush=True)
 
 
+def racer(directory):
+    """Sunspire Studios, Tux Racer, Ingo's Speedway (GPL-2.0-or-later).
+    https://commons.wikimedia.org/wiki/File:Tux_Racer_gameplay_(Ingo%27s_Speedway).webm
+    Temporary, silent 640x360 transcodes. Save only no-B scalar observations.
+    """
+    import hashlib
+    from fractions import Fraction
+    from io import BytesIO
+    from pathlib import Path
+    from urllib.request import Request, urlopen
+    import av
+
+    url = "https://upload.wikimedia.org/wikipedia/commons/d/de/Tux_Racer_gameplay_%28Ingo%27s_Speedway%29.webm"
+    req = Request(url, headers={"User-Agent": "RCI-Research/1.0 (https://github.com/San-Lins/RCI)"})
+    with urlopen(req, timeout=25) as response:
+        raw = response.read(16 << 20)
+    if len(raw) >= 16 << 20 or not raw.startswith(bytes.fromhex("1a45dfa3")):
+        raise ValueError("unexpected WebM")
+    digest = hashlib.sha256(raw).hexdigest()
+    print("CLV-source", digest, flush=True)
+    for bf in (0, 2):
+        output = BytesIO()
+        stamps = []
+        with av.open(BytesIO(raw), format="webm") as src, av.open(output, "w", format="mp4") as dst:
+            rate = src.streams.video[0].average_rate or 30
+            stream = dst.add_stream("libx264", rate=rate)
+            stream.width, stream.height, stream.pix_fmt = 640, 360, "yuv420p"
+            codec = stream.codec_context
+            codec.thread_count = 1
+            codec.time_base = Fraction(1, 1000)
+            stream.options = {"crf": "20", "preset": "veryfast",
+                              "x264-params": f"bframes={bf}:b-adapt=0:ref=1:keyint=120:scenecut=0:asm=0"}
+            for frame in src.decode(video=0):
+                stamp = frame.pts * frame.time_base
+                if not stamps:
+                    first = stamp
+                stamps.append(stamp - first)
+                scaled = frame.reformat(640, 360, format="yuv420p")
+                scaled.time_base = Fraction(1, 1000)
+                scaled.pts = int(stamps[-1] * 1000)
+                for packet in stream.encode(scaled):
+                    dst.mux(packet)
+                if len(stamps) == 600:
+                    break
+            for packet in stream.encode():
+                dst.mux(packet)
+        data = output.getvalue()
+        print("CLV-rate", rate, stamps[-1], flush=True)
+        payload = benchmark(data, hashlib.sha256(data).hexdigest(), 600, bool(bf), stamps)
+        if not bf:
+            observations = payload
+    with (Path(directory) / "racer.jsonl").open("xb") as file:
+        file.write(observations)
+
+
+def hosted_gameplay():
+    """Temporary hosted run of the Tux Racer experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0", "numpy==2.4.6"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "racer", folder],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
+
+
 def check_offline():
     import json
     from fractions import Fraction
@@ -493,6 +586,9 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
+    if len(sys.argv) == 3 and sys.argv[1] == "racer":
+        racer(sys.argv[2])
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] in ("gameplay", "benchmark"):
         gameplay(sys.argv[2], compare=sys.argv[1] == "benchmark")
         sys.exit(0)
@@ -503,6 +599,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
