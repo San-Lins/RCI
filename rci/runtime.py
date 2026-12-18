@@ -303,8 +303,118 @@ class _SequencedProgress(_ProgressSimulation):
         return True
 
 
+def _pcm_stream(events, clips, rate, duration_ms, marks):
+    """Offline mono s16le. Consume each yielded block before requesting the next.
+
+    Events arrive in received_ms order. Sink completion is not speaker feedback.
+    """
+    rt = Runtime()
+    events = iter(events)
+    event = next(events, None)
+    claim, advice, correction = clips
+    warning = claim + advice
+    audio, offset, mode = b"", 0, None
+    confirmed = False
+    correction_until = 0
+    for ms in range(0, duration_ms, 10):
+        start = ms * rate // 1000
+        end = min(ms + 10, duration_ms) * rate // 1000
+        if rt.tick(ms):
+            audio, mode, confirmed = b"", None, False
+            marks.append(("expired", start))
+        if mode == "correction" and ms >= correction_until:
+            audio, mode = b"", None
+            marks.append(("correction_expired", start))
+        while event is not None and event["received_ms"] <= ms:
+            before = rt.order
+            actions = rt.ingest(event, ms)
+            kind = event["type"]
+            if rt.order != before and kind == "stream.gap":
+                audio, mode, confirmed = b"", None, False
+                marks.append(("gap", start))
+            elif "speak" in actions:
+                audio, offset, mode, confirmed = warning, 0, "warning", False
+                marks.append(("warning", start))
+            elif "stop" in actions:
+                audio, mode = b"", None
+                marks.append(("stop", start))
+                if confirmed and kind == "stamina.recovered":
+                    audio, offset, mode = correction, 0, "correction"
+                    correction_until = event["expires_ms"]
+                confirmed = False
+            event = next(events, None)
+
+        size = 2 * (end - start)
+        chunk = audio[offset:offset + size]
+        if chunk and not offset and mode == "correction":
+            marks.append(("correction", start))
+        yield chunk.ljust(size, b"\0")
+        # Mark only bytes accepted by the sink, including partial final blocks.
+        if chunk:
+            if mode == "warning" and offset < len(claim) <= offset + len(chunk):
+                confirmed = True
+                marks.append(("claim_end", start + (len(claim) - offset) // 2))
+            offset += len(chunk)
+            if offset == len(audio):
+                marks.append((mode + "_end", start + len(chunk) // 2))
+                audio, mode = b"", None
+
+
+def _audio_event(key, kind, ms, ttl=15000):
+    return dict(id=key, type=kind, session="pcm-demo", source="clv",
+                observed_ms=ms, received_ms=ms, revision=ms, expires_ms=ms + ttl,
+                confidence=1.0, evidence=[f"demo/{ms}"])
+
+
+def _speech_demo(path):
+    """python3 -m rci.runtime --speech-demo new.wav (requires espeak-ng)."""
+    import subprocess
+    import tempfile
+    import wave
+    from pathlib import Path
+
+    clips = []
+    rates = set()
+    with tempfile.TemporaryDirectory() as folder:
+        for i, phrase in enumerate(("体力不足。", "建议停下来休息一下。", "体力已经恢复了。")):
+            src = Path(folder) / f"{i}.wav"
+            subprocess.run(["espeak-ng", "-v", "cmn", "-s", "195", "-w", str(src), phrase],
+                           check=True)
+            with wave.open(str(src), "rb") as wav:
+                if wav.getnchannels() != 1 or wav.getsampwidth() != 2:
+                    raise ValueError("expected mono s16le")
+                rates.add(wav.getframerate())
+                clips.append(wav.readframes(wav.getnframes()))
+    if len(rates) != 1 or not all(map(any, clips)):
+        raise ValueError("empty speech or mixed sample rates")
+    rate = rates.pop()
+    claim, advice, correction = clips
+    recovery = (len(claim) // 2 * 1000 + rate - 1) // rate + 250
+    events = [_audio_event("low", "stamina.low", 0),
+              _audio_event("ok", "stamina.recovered", recovery)]
+    duration = recovery + len(correction) * 500 // rate + 200
+    marks = []
+    with open(path, "xb") as file, wave.open(file, "wb") as out:
+        out.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        for chunk in _pcm_stream(events, clips, rate, duration, marks):
+            out.writeframesraw(chunk)
+    with wave.open(str(path), "rb") as check:
+        data = check.readframes(check.getnframes())
+    cut = ((recovery + 9) // 10 * 10) * rate // 1000
+    expected = (claim + advice)[:2 * cut] + correction
+    if not len(claim) < 2 * cut < len(claim + advice) or data != expected.ljust(
+            2 * (duration * rate // 1000), b"\0"):
+        raise ValueError("unexpected PCM splice")
+    print(f"speech_demo rate={rate} recovery_ms={recovery} frames={len(data)//2} marks={marks}")
+
+
 if __name__ == "__main__":
+    import sys
     import unittest
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--speech-demo":
+        _speech_demo(sys.argv[2])
+        raise SystemExit(0)
 
     class RuntimeClockTests(unittest.TestCase):
         """One synthetic session. Only explicit ticks advance idle playback."""
@@ -845,5 +955,66 @@ if __name__ == "__main__":
                     p95 = waits[(95 * len(waits) - 1) // 100] if waits else None
                     print(f"channel={fault} seq={sequenced} n=9600 missed={missed} "
                           f"false={false} unknown={unknown} p95_ms={p95}")
+
+        def test_pcm_boundary_and_stop(self):
+            clips = (b"aa" * 25, b"bb" * 50, b"cc" * 17)
+            for when in (19, 21, 30, 31):
+                marks = []
+                low = _audio_event("low", "stamina.low", 0)
+                ok = _audio_event("ok", "stamina.recovered", when)
+                data = b"".join(_pcm_stream([low, ok, ok], clips, 1000, 100, marks))
+                cut = (when + 9) // 10 * 10
+                prefix = (clips[0] + clips[1])[:2 * cut]
+                expected = prefix + (clips[2] if cut >= 25 else b"")
+                self.assertEqual(data, expected.ljust(200, b"\0"))
+                self.assertEqual(marks.count(("stop", cut)), 1)
+                self.assertEqual(("claim_end", 25) in marks, cut >= 25)
+                self.assertEqual(("correction_end", cut + 17) in marks, cut >= 25)
+
+        def test_pcm_gap_expiry_and_new_warning(self):
+            clips = (b"aa" * 10, b"bb" * 90, b"cc" * 100)
+            low = _audio_event("low", "stamina.low", 0)
+            ok = _audio_event("ok", "stamina.recovered", 20)
+            gap = _audio_event("gap", "stream.gap", 35)
+            new = _audio_event("new", "stamina.low", 35)
+            for events, expected in (
+                    ([low, gap], b"aa"*10 + b"bb"*30),
+                    ([dict(low, expires_ms=35)], b"aa"*10 + b"bb"*30),
+                    ([low, ok, gap], b"aa"*10 + b"bb"*10 + b"cc"*20),
+                    ([low, dict(ok, expires_ms=35)], b"aa"*10 + b"bb"*10 + b"cc"*20),
+                    ([low, ok, new], b"aa"*10 + b"bb"*10 + b"cc"*20 + b"aa"*10 + b"bb"*10)):
+                data = b"".join(_pcm_stream(events, clips, 1000, 60, []))
+                self.assertEqual(data, expected.ljust(120, b"\0"))
+
+        def test_pcm_fractional_blocks(self):
+            chunks = list(_pcm_stream([], (b"", b"", b""), 22050, 1003, []))
+            self.assertEqual(len(chunks), 101)
+            self.assertEqual(sum(map(len, chunks)), 2 * (1003 * 22050 // 1000))
+
+        def test_mandarin_wav(self):
+            import shutil
+            import tempfile
+            from pathlib import Path
+            import os
+            import subprocess
+            if (os.getenv("RUNNER_ENVIRONMENT") == "github-hosted"
+                    and not shutil.which("espeak-ng")):
+                with tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    subprocess.run(["apt-get", "download", "espeak-ng", "espeak-ng-data",
+                                    "libespeak-ng1", "libpcaudio0", "libsonic0"],
+                                   cwd=root, check=True, timeout=90)
+                    for package in root.glob("*.deb"):
+                        subprocess.run(["dpkg-deb", "-x", package, root], check=True)
+                    lib = next(root.glob("usr/lib/*/espeak-ng-data")).parent
+                    os.environ["LD_LIBRARY_PATH"] = str(lib)
+                    os.environ["ESPEAK_DATA_PATH"] = str(lib)
+                    os.environ["PATH"] = str(root / "usr/bin") + ":" + os.environ["PATH"]
+                    _speech_demo(root / "demo.wav")
+                return
+            if not shutil.which("espeak-ng"):
+                self.skipTest("optional espeak-ng unavailable")
+            with tempfile.TemporaryDirectory() as folder:
+                _speech_demo(Path(folder) / "demo.wav")
 
     unittest.main(verbosity=2)
