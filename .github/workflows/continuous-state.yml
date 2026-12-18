@@ -1,0 +1,24 @@
+name: Continuous state replay
+on:
+  push:
+    branches: [prototype/continuous-state-v1]
+    paths:
+      - 'rci/**'
+      - '.github/workflows/continuous-state.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run synthetic checks
+        run: |
+          python3 --version
+          python3 -m rci.runtime
+          python3 -m rci.clv.state
+          python3 -m rci.clv.jepa.predictor
+          python3 -m rci.replay -v
