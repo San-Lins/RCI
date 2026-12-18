@@ -49,10 +49,78 @@ class Runtime:
 
 
 if __name__ == "__main__":
-    rt = Runtime()
-    low = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
-               expires_ms=10, revision=1, type="stamina.low")
-    assert rt.ingest(low, 2) == ["speak"]
-    assert rt.accept_result("a", 3)
-    assert rt.ingest(dict(low, id="b", type="stream.gap", revision=2), 4) == ["stop"]
-    assert not rt.accept_result("a", 5)
+    import unittest
+
+    class RuntimeClockTests(unittest.TestCase):
+        """One synthetic session. Only explicit ticks advance idle playback."""
+
+        def setUp(self):
+            self.rt = Runtime()
+            self.now = 0
+            self.low = dict(id="low", session="demo", source="clv", type="stamina.low",
+                            observed_ms=10, received_ms=12, expires_ms=100,
+                            revision=1, confidence=1.0, evidence=["demo/10"])
+            self.assertEqual(self.at(12, self.low), ["speak"])
+            self.assertTrue(self.rt.accept_result("low", self.now))
+
+        def at(self, ms, event=None):
+            self.assertGreaterEqual(ms, self.now)
+            self.now = ms
+            if event is None:
+                return self.rt.tick(ms)
+            return self.rt.ingest(event, ms)
+
+        def event(self, key, kind, ms):
+            return dict(self.low, id=key, type=kind, observed_ms=ms, received_ms=ms,
+                        revision=ms, expires_ms=ms + 100, evidence=[f"demo/{ms}"])
+
+        def test_idle_deadline(self):
+            self.assertEqual(self.at(99), [])
+            self.assertTrue(self.rt.accept_result("low", 99))
+            self.assertFalse(self.rt.accept_result("low", 100))
+            self.assertEqual(self.at(100), ["stop"])
+            self.assertEqual(self.at(100), [])
+            self.assertEqual(self.at(500), [])
+            self.assertFalse(self.rt.accept_result("low", self.now))
+
+        def test_recovery_and_late_result_during_next_alert(self):
+            self.assertEqual(self.at(15, self.low), [])
+            recovered = self.event("ok", "stamina.recovered", 30)
+            self.assertEqual(self.at(30, recovered), ["stop"])
+            self.assertEqual(self.at(31, recovered), [])
+            late = self.event("late", "stamina.low", 20)
+            late["received_ms"] = 32
+            self.assertEqual(self.at(32, late), [])
+            self.assertFalse(self.rt.accept_result("low", self.now))
+            self.assertEqual(self.at(40, self.event("new", "stamina.low", 40)), ["speak"])
+            self.assertFalse(self.rt.accept_result("low", 41))
+            self.assertTrue(self.rt.accept_result("new", 41))
+            self.assertEqual(self.at(100), [])
+            self.assertEqual(self.at(140), ["stop"])
+
+        def test_recovery_at_deadline(self):
+            recovered = self.event("ok", "stamina.recovered", 100)
+            self.assertEqual(self.at(100, recovered), ["stop"])
+            self.assertEqual(self.at(100), [])
+            self.assertFalse(self.rt.accept_result("low", self.now))
+
+        def test_gap_requires_anchor(self):
+            gap = self.event("gap", "stream.gap", 20)
+            self.assertEqual(self.at(20, gap), ["stop"])
+            self.assertEqual(self.at(21, gap), [])
+            self.assertEqual(self.at(30, self.event("blocked", "stamina.low", 30)), [])
+            self.assertEqual(self.at(40, self.event("anchor", "stream.anchor", 40)), [])
+            self.assertFalse(self.rt.accept_result("low", self.now))
+            self.assertEqual(self.at(50, self.event("fresh", "stamina.low", 50)), ["speak"])
+            self.assertEqual(self.at(150), ["stop"])
+            self.assertEqual(self.at(151), [])
+
+        def test_refresh_replaces_basis_without_repeating_speech(self):
+            self.assertEqual(self.at(50, self.event("update", "stamina.low", 50)), [])
+            self.assertFalse(self.rt.accept_result("low", self.now))
+            self.assertTrue(self.rt.accept_result("update", self.now))
+            self.assertEqual(self.at(100), [])
+            self.assertEqual(self.at(160), ["stop"])
+            self.assertEqual(self.at(161), [])
+
+    unittest.main(verbosity=2)
