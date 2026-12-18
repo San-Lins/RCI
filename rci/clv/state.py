@@ -5,6 +5,8 @@ python -m rci.clv.state check-codec         # PyAV 16.1.0 with libx264
 python -m rci.clv.state export input.mp4 > rows.jsonl 2> stats.json
 python -m rci.clv.state replay rows.jsonl
 
+python -m rci.clv.state gameplay EMPTY_DIRECTORY  # download public P1H excerpt
+
 Consume outputs only on success. Positive MV source indicates a future
 reference. Keep such recordings separate from causal prediction tests.
 """
@@ -301,6 +303,107 @@ def check_files(data, expected, report, session):
                                                   timeout=15)) == report
 
 
+def gameplay(directory):
+    """Re-encode the P1H public excerpt; keep video in temporary storage.
+
+    Xbox México, Xbox Masterclass https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68s
+    https://commons.wikimedia.org/wiki/File:Minecraft_Beta_Gameplay.webm
+    CC BY 3.0 https://creativecommons.org/licenses/by/3.0/
+    Changes: remove audio, resize to 640x360, CFR 60, H.264 without B frames.
+    """
+    import hashlib
+    import json
+    from fractions import Fraction
+    from io import BytesIO
+    from pathlib import Path
+    from urllib.request import Request, urlopen
+    import av
+
+    directory = Path(directory)
+    url = "https://upload.wikimedia.org/wikipedia/commons/5/5a/Minecraft_Beta_Gameplay.webm"
+    request = Request(url, headers={"User-Agent": "RCI-Research/1.0 (https://github.com/San-Lins/RCI)"})
+    with urlopen(request, timeout=25) as response:
+        raw = response.read(16 << 20)
+    if len(raw) >= 16 << 20 or not raw.startswith(bytes.fromhex("1a45dfa3")):
+        raise ValueError("unexpected WebM")
+    original = hashlib.sha256(raw).hexdigest()
+    print("CLV-source", original, flush=True)
+    out = BytesIO()
+    with av.open(BytesIO(raw), format="webm") as source, av.open(out, "w", format="mp4") as target:
+        stream = target.add_stream("libx264", rate=60)
+        stream.width, stream.height, stream.pix_fmt = 640, 360, "yuv420p"
+        stream.codec_context.thread_count = 1
+        stream.options = {"crf": "20", "preset": "veryfast",
+                          "x264-params": "bframes=0:ref=1:keyint=120:scenecut=0:asm=0"}
+        count = 0
+        for frame in source.decode(video=0):
+            if count >= 837 or (frame.width, frame.height) != (1920, 1080):
+                raise ValueError("unexpected source size")
+            if count == 0:
+                start = frame.pts * frame.time_base
+            if abs(frame.pts * frame.time_base - start - Fraction(count, 60)) > Fraction(2, 1000):
+                raise ValueError("source clock drift")
+            scaled = frame.reformat(640, 360, format="yuv420p")
+            scaled.pts, scaled.time_base = count, Fraction(1, 60)
+            for packet in stream.encode(scaled):
+                target.mux(packet)
+            count += 1
+        if count != 837:
+            raise ValueError(f"unexpected frame count {count}")
+        for packet in stream.encode():
+            target.mux(packet)
+    data = out.getvalue()
+    session = hashlib.sha256(data).hexdigest()
+    result = dict(source_sha256=original, sha256=session, runs=[])
+    previous = None
+    for enabled in (False, True, True, False):
+        stats = dict(export_mvs=enabled)
+        samples = list(video_samples(BytesIO(data), stats, export_mvs=enabled))
+        if [t for t, _ in samples] != [Fraction(i, 60) for i in range(count)]:
+            raise ValueError("unexpected output clock")
+        if stats["b_frames"] or stats["future_ref_frames"]:
+            raise ValueError("future reference")
+        if enabled:
+            lines = [json.dumps(row, allow_nan=False, separators=(",", ":"))
+                     for row in events(samples, session, 250, stats)]
+            report = replay(lines)
+            if not report["pairs"] or report["pairs"] != count - stats["missing_mv"] - stats["anchors"]:
+                raise ValueError("pair accounting")
+            result["replay"] = report
+            payload = ("\n".join(lines) + "\n").encode()
+            if previous is not None and previous != payload:
+                raise ValueError("non-reproducible features")
+            previous = payload
+        elif any(v is not None for _, v in samples):
+            raise ValueError("control exported vectors")
+        result["runs"].append(stats)
+    result["jsonl_sha256"] = hashlib.sha256(previous).hexdigest()
+    with (directory / "features.jsonl").open("xb") as file:
+        file.write(previous)
+    print("CLV-game", json.dumps(result), flush=True)
+
+
+def hosted_gameplay():
+    """Temporary hosted run of the P1H experiment."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", folder, "av==16.1.0"], check=True, timeout=40)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "gameplay", folder],
+                       env=dict(os.environ, PYTHONPATH=folder), check=True, timeout=95)
+        report = subprocess.check_output([sys.executable, "-m", "rci.clv.jepa.evaluate",
+                                          "--compare", os.path.join(folder, "features.jsonl")])
+        print("CLV-compare", report.decode())
+
+
 def check_offline():
     import json
     from fractions import Fraction
@@ -332,6 +435,9 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
+    if len(sys.argv) == 3 and sys.argv[1] == "gameplay":
+        gameplay(sys.argv[2])
+        sys.exit(0)
     if sys.argv[1:] == ["check-codec"]:
         check_codec()
         sys.exit(0)
@@ -339,6 +445,7 @@ if __name__ == "__main__":
         cli()
         sys.exit(0)
     check_offline()
+    hosted_gameplay()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
