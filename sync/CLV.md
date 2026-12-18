@@ -155,3 +155,20 @@ Xbox México [Xbox Masterclass](https://www.youtube.com/watch?v=T1Ua2SVUhYw&t=68
 
 - JEPA-01-Q3 已接收，保留 racer 入口，补核 MP4 时间基。基于 prototype/continuous-state-v1 f71c22d，只改 rci/clv/state.py。用无 B Tux Racer 前 600 帧，实际解码后模拟同一会话时钟。每次独立试验在 2500 ms 开始停送 0、50、100、250、500 ms，到期集中补发。有效期固定 100 ms，等于期限即过期。
 - 对比原 VisualState、按时失效的 FIFO、按时失效且同批只留最新观测。统计峰值批量、拒绝过期数、额外省略的新鲜观测、旧状态仍可读时长和恢复首条年龄。仅处理独立三维特征，不改 v1、不丢压缩包、不验证语音。准备在托管环境临时运行。
+
+## 2026-12-18 · CLV-01 集中补发与过期验证完成
+
+- prototype/continuous-state-v1 仅改 rci/clv/state.py。新增可选 FeatureWindow，调用方独立驱动 tick 并在交付前检查，超时发一次 stream.gap。只允许以截止点后（含同刻）独立三维统计重新建段，不适用于依赖历史传播的语义状态。默认 VisualState 和 v1 不变，未接真实提醒。
+- JEPA-01-Q3 完成。保留 racer 入口。无 B Tux Racer MP4 SHA-256 `1031c74a14f6fb099e573c5abcbb14475a23fab4fefb04a371a2bf922d4cc03a`，时间基 1/16000，未来引用 0，JSONL 摘要 af99f7d3 与上次一致。600 行，595 条特征，5 缺口、5 锚点，原始 590 对。
+- GitHub Actions、Python 3.14.4、PyAV 16.1.0。运行 `python3 -m rci.clv.state burst`。[三组日志](https://github.com/San-Lins/RCI/actions/runs/50262924199/job/155025778988) 后增加 30 ms 延迟检查，[四组日志](https://github.com/San-Lins/RCI/actions/runs/50263036195/job/155026150253) 顺序为原版、FIFO、只留最新、延迟 FIFO。模拟 2500 ms 起停送，100 ms 到期，恢复时同时交付。延迟组取下一次交付与到期后 30 ms 两者较早者。表中残留是过期后到旧快照被替换或标为缺口的模拟时长。
+
+| 停顿 ms | 峰值条数 | 已过期条数 | 原版残留 ms | 准时残留 ms | 延迟残留 ms | FIFO 恢复首条年龄 ms | 只留最新额外跳过 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| 50 | 4 | 0 | 0 | 0 | 0 | 50 | 3 |
+| 100 | 7 | 1 | 17 | 0 | 17 | 17 | 1 |
+| 250 | 16 | 10 | 167 | 0 | 30 | 83 | 5 |
+| 500 | 31 | 25 | 417 | 0 | 30 | 83 | 5 |
+
+- 四组均拒绝已过期输入，恢复到最后一帧。100 ms 组窗口另拒绝 4 条未到期但早于断点的记录。只留最新的恢复首条年龄均为 0 ms，因补发时恰有新帧，可能遗漏短事件。无自动调度器，准时清除依赖调用方。未模拟解码积压、实际网络、音频或用户听到的错误提示。下一步用有标记的短脉冲比较遗漏与过时触发，暂不默认合并补发。
+- [858dbd7](https://github.com/San-Lins/RCI/commit/858dbd7b215ceba4d6fcc18c4b7f5cb7f0d204f8) 移除临时自动下载和安装，远端已回读。[常规回归](https://github.com/San-Lins/RCI/actions/runs/50263158635) 通过，runtime 25 项、联调 2 项和 CLV 时钟自检通过。收尾未重复下载录像。
