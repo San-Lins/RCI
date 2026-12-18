@@ -131,7 +131,7 @@ def replay(lines):
     return dict(rows=rows, pairs=pairs, gaps=gaps, anchors=anchors)
 
 
-def video_samples(source, stats):
+def video_samples(source, stats, export_mvs=True):
     """Full decode including decoder flush. No RGB conversion or model calls."""
     from time import perf_counter_ns
     import av
@@ -141,9 +141,10 @@ def video_samples(source, stats):
         codec = stream.codec_context
         if codec.name != "h264":
             raise ValueError("expected H.264")
-        codec.options = {**codec.options, "flags2": "+export_mvs"}
+        if export_mvs:
+            codec.options = {**codec.options, "flags2": "+export_mvs"}
         codec.thread_count = 1
-        stats.update(pyav=av.__version__, codec=codec.name, stream=stream.index,
+        stats.update(b_frames=0, pyav=av.__version__, codec=codec.name, stream=stream.index,
                      time_base=str(stream.time_base), width=codec.width, height=codec.height,
                      demux_ns=0, decode_ns=0, feature_ns=0, rgb_ns=0, model_calls=0)
         packets = iter(container.demux(stream))
@@ -158,6 +159,7 @@ def video_samples(source, stats):
             stats["decode_ns"] += perf_counter_ns() - start
             for frame in frames:
                 start = perf_counter_ns()
+                stats["b_frames"] += frame.pict_type == av.video.frame.PictureType.B
                 stamp = None if frame.pts is None else frame.pts * frame.time_base
                 vectors = frame.side_data.get("MOTION_VECTORS")
                 values = motion_features(() if vectors is None or frame.is_corrupt else vectors,
@@ -196,6 +198,88 @@ def cli():
         raise ValueError("no usable vectors with valid timestamps")
 
 
+def synthetic_video(bframes):
+    """Encode deterministic moving luma texture, without an external recording."""
+    from io import BytesIO
+    import av
+
+    output = BytesIO()
+    with av.open(output, "w", format="mp4") as container:
+        stream = container.add_stream("libx264", rate=25)
+        stream.width, stream.height = 320, 192
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.thread_count = 1
+        stream.options = {"x264-params": f"bframes={bframes}:b-adapt=0:keyint=25:scenecut=0"}
+        texture = bytes((x * 17 ^ (x // 13) * 41) % 220 + 16 for x in range(320))
+        for i in range(75):
+            frame = av.VideoFrame(320, 192, "yuv420p")
+            frame.pts = i
+            y, u, v = frame.planes
+            buf = bytearray(y.buffer_size)
+            for line in range(192):
+                offset = (line // 8 * 7 + i * 3) % 320
+                start = line * y.line_size
+                buf[start:start + 320] = texture[offset:] + texture[:offset]
+            y.update(bytes(buf))
+            for plane in (u, v):
+                plane.update(bytes([128]) * plane.buffer_size)
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return output.getvalue()
+
+
+def check_codec():
+    import hashlib
+    import json
+    from io import BytesIO
+    from fractions import Fraction
+
+    for bf in (0, 2):
+        data = synthetic_video(bf)
+        session = hashlib.sha256(data).hexdigest()
+        baseline = {}
+        raw = list(video_samples(BytesIO(data), baseline, export_mvs=False))
+        assert [t for t, _ in raw] == [Fraction(i, 25) for i in range(75)]
+        assert all(value is None for _, value in raw)
+        assert bool(baseline["b_frames"]) == bool(bf)
+        outputs = []
+        for _ in range(2):
+            stats = {}
+            samples = list(video_samples(BytesIO(data), stats))
+            assert [t for t, _ in samples] == [t for t, _ in raw]
+            assert any(v and v[2] > 0 for _, v in samples)
+            lines = [json.dumps(row, allow_nan=False, separators=(",", ":"))
+                     for row in events(samples, session, 250, stats)]
+            report = replay(lines)
+            assert stats["bad_pts"] == 0 and stats["missing_mv"] >= 3
+            assert report["pairs"] == 75 - stats["missing_mv"] - stats["anchors"] > 0
+            outputs.append(lines)
+        assert outputs[0] == outputs[1]
+        print("CLV-H264", json.dumps(dict(stats, **{"replay": report,
+              "control_decode_ns": baseline["decode_ns"], "repeat_equal": True})))
+
+
+def hosted_codec_check():
+    """Only the project's hosted synthetic job provisions a temporary PyAV wheel."""
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    if (os.getenv("GITHUB_REPOSITORY") != "San-Lins/RCI" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+            os.getenv("GITHUB_JOB") != "replay"):
+        return
+    with tempfile.TemporaryDirectory() as target:
+        subprocess.run([sys.executable, "-m", "pip", "install", "--isolated",
+                        "--only-binary=:all:", "--no-deps", "--no-cache-dir",
+                        "--target", target, "av==16.1.0"], check=True, timeout=60)
+        subprocess.run([sys.executable, "-m", "rci.clv.state", "check-codec"],
+                       env=dict(os.environ, PYTHONPATH=target), check=True, timeout=50)
+
+
 def check_offline():
     import json
     from fractions import Fraction
@@ -227,10 +311,14 @@ def check_offline():
 if __name__ == "__main__":
     import sys
 
+    if sys.argv[1:] == ["check-codec"]:
+        check_codec()
+        sys.exit(0)
     if len(sys.argv) > 1:
         cli()
         sys.exit(0)
     check_offline()
+    hosted_codec_check()
     state = VisualState()
     e = dict(id="a", session="s", source="clv", observed_ms=1, received_ms=2,
              expires_ms=10, revision=1, type="stream.anchor", evidence=["a"])
